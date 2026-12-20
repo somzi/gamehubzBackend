@@ -268,6 +268,7 @@ namespace GameHubz.Logic.Services
             return new TeamMatchDetailsDto
             {
                 TeamMatchId = projection.TeamMatchId,
+                TournamentStatus = projection.TournamentStatus,
                 Status = projection.Status,
                 WinnerTeamParticipantId = projection.WinnerTeamParticipantId,
                 HomeTeamParticipantId = projection.HomeTeamParticipantId,

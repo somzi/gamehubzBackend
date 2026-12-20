@@ -166,6 +166,12 @@ namespace GameHubz.Data.Repository
                 && !t.TournamentStages!.Any()
                 && !this.ContextBase.Set<MatchEntity>().Any(m => m.TournamentId == tournamentId));
 
+        // Pending registrations can be processed after sign-up closes, until the draw.
+        public Task<bool> CanApproveRegistrations(Guid tournamentId) =>
+            this.BaseDbSet().AnyAsync(t => t.Id == tournamentId && t.Hub != null
+                && (t.Status == TournamentStatus.RegistrationOpen || t.Status == TournamentStatus.RegistrationClosed)
+                && !t.TournamentStages!.Any());
+
         public async Task LockEntry(Guid tournamentId)
         {
             // Its own key space (not the advancement lock's), so a sign-up never waits on bracket work.
@@ -617,8 +623,9 @@ namespace GameHubz.Data.Repository
                     // A soft-deleted hub is filtered out of the join, and reading its NULL into a
                     // Guid would throw — every match action on that tournament would 500.
                     HubOwnerUserId = t.Hub != null ? t.Hub.UserId : Guid.Empty,
-                      CanModifyResults = t.Hub != null && t.Status != TournamentStatus.Cancelled
-                          && t.Status != TournamentStatus.Deleted,
+                    CanModifyResults = t.Hub != null && t.Status != TournamentStatus.Cancelled
+                        && t.Status != TournamentStatus.Deleted,
+                    CanScheduleMatches = t.Hub != null && t.Status == TournamentStatus.InProgress,
                     RequireResultApproval = t.RequireResultApproval,
                     RequireMatchCheckIn = t.RequireMatchCheckIn,
                     CheckInGraceMinutes = t.CheckInGraceMinutes,

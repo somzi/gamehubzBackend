@@ -22,13 +22,22 @@ namespace GameHubz.Logic.Services
             this.storageService = storageService;
         }
 
+        // Rotate one key per affected player after commit. A read that started before the
+        // write can only populate the old version, and paginated history needs no Redis scan.
+        // Keep the version longer than every payload it names (at most one minute).
+        internal static Task InvalidateResultsAsync(ICacheService cache, Guid userId) =>
+            cache.SetAsync($"results_version:{userId}", Guid.NewGuid().ToString("N"), TimeSpan.FromMinutes(5));
+
+        internal static async Task<string> GetResultsVersionAsync(ICacheService cache, Guid id) =>
+            await cache.GetAsync<string>($"results_version:{id}") ?? "initial";
+
+        private Task<string> ResultsVersion(Guid id) => GetResultsVersionAsync(cacheService, id);
+
         public async Task<List<MatchListItemDto>> GetMatches(Guid id, int pageNumber)
         {
             const int pageSize = 10;
 
-            // Short TTL — match results change but only when the user finishes a match.
-            // 30s lag is fine, no explicit invalidation needed.
-            string key = $"user_matches:{id}:p:{pageNumber}";
+            string key = $"user_matches:{id}:p:{pageNumber}:{await ResultsVersion(id)}";
             var cached = await cacheService.GetAsync<List<MatchListItemDto>>(key);
             if (cached != null) return cached;
 
@@ -40,7 +49,7 @@ namespace GameHubz.Logic.Services
 
         public async Task<PlayerMatchesDto> GetStats(Guid id)
         {
-            string key = $"player_stats:{id}";
+            string key = $"player_stats:{id}:{await ResultsVersion(id)}";
 
             var cachedStats = await cacheService.GetAsync<PlayerMatchesDto>(key);
             if (cachedStats != null) return cachedStats;
@@ -66,7 +75,7 @@ namespace GameHubz.Logic.Services
         {
             const int pageSize = 10;
 
-            string key = $"user_profile_tournaments:{id}:p:{pageNumber}";
+            string key = $"user_profile_tournaments:{id}:p:{pageNumber}:{await ResultsVersion(id)}";
             var cached = await cacheService.GetAsync<EntityListDto<TournamentOverview>>(key);
             if (cached != null) return cached;
 
@@ -167,7 +176,7 @@ namespace GameHubz.Logic.Services
 
         public async Task<PlayerMatchesV2Dto> GetStatsV2(Guid id)
         {
-            string key = $"player_stats_v2:{id}";
+            string key = $"player_stats_v2:{id}:{await ResultsVersion(id)}";
 
             var cachedStats = await cacheService.GetAsync<PlayerMatchesV2Dto>(key);
             if (cachedStats != null) return cachedStats;
@@ -221,7 +230,7 @@ namespace GameHubz.Logic.Services
         /// </summary>
         public async Task<HeadToHeadDto> GetHeadToHead(Guid id, Guid opponentId)
         {
-            string key = $"head_to_head:{id}:{opponentId}";
+            string key = $"head_to_head:{id}:{opponentId}:{await ResultsVersion(id)}:{await ResultsVersion(opponentId)}";
 
             var cached = await cacheService.GetAsync<HeadToHeadDto>(key);
             if (cached != null) return cached;

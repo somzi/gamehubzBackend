@@ -3426,7 +3426,7 @@ namespace GameHubz.Logic.Services
                     affectedUserIds.Add(m.UserId!.Value);
 
             foreach (var userId in affectedUserIds)
-                await cacheService.RemoveAsync($"player_stats:{userId}");
+                await UserProfileService.InvalidateResultsAsync(cacheService, userId);
 
             await cacheService.RemoveByPatternAsync($"bracket:{match.TournamentId}:*");
             await cacheService.RemoveByPatternAsync($"bracket:v3:{match.TournamentId}:*");
@@ -3853,7 +3853,7 @@ namespace GameHubz.Logic.Services
 
             foreach (var userId in affectedUserIds)
             {
-                await cacheService.RemoveAsync($"player_stats:{userId}");
+                await UserProfileService.InvalidateResultsAsync(cacheService, userId);
                 await this.badgeService.PushAsync(userId);
             }
 
@@ -4231,7 +4231,7 @@ namespace GameHubz.Logic.Services
 
             foreach (var userId in affectedUserIds)
             {
-                await cacheService.RemoveAsync($"player_stats:{userId}");
+                await UserProfileService.InvalidateResultsAsync(cacheService, userId);
                 await this.badgeService.PushAsync(userId);
             }
 
@@ -4393,7 +4393,7 @@ namespace GameHubz.Logic.Services
 
             foreach (var userId in affectedUserIds)
             {
-                await cacheService.RemoveAsync($"player_stats:{userId}");
+                await UserProfileService.InvalidateResultsAsync(cacheService, userId);
                 await this.badgeService.PushAsync(userId);
             }
 
@@ -4717,8 +4717,10 @@ namespace GameHubz.Logic.Services
                 await this.AppUnitOfWork.TournamentRepository.ReleaseAdvancementLock(tournamentId);
             }
 
-            // Clear Cache
+            // Include the actual players even if they are no longer on the current roster.
             var affectedUserIds = new HashSet<Guid>();
+            if (match.HomeUserId.HasValue) affectedUserIds.Add(match.HomeUserId.Value);
+            if (match.AwayUserId.HasValue) affectedUserIds.Add(match.AwayUserId.Value);
             if (match.HomeParticipant?.UserId != null) affectedUserIds.Add(match.HomeParticipant.UserId.Value);
             if (match.AwayParticipant?.UserId != null) affectedUserIds.Add(match.AwayParticipant.UserId.Value);
 
@@ -4731,7 +4733,7 @@ namespace GameHubz.Logic.Services
                     affectedUserIds.Add(m.UserId!.Value);
 
             foreach (var userId in affectedUserIds)
-                await cacheService.RemoveAsync($"player_stats:{userId}");
+                await UserProfileService.InvalidateResultsAsync(cacheService, userId);
 
             // Result is now official → any "result to confirm" badge on these participants
             // clears, and the schedule badge may change. Refresh both sides live.

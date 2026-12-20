@@ -10,6 +10,7 @@ namespace GameHubz.DataModels.Models
     {
         public Guid HubOwnerUserId { get; set; }
         public bool CanModifyResults { get; set; }
+        public bool CanScheduleMatches { get; set; }
         public bool RequireResultApproval { get; set; }
 
         /// <summary>

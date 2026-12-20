@@ -483,10 +483,12 @@ namespace GameHubz.Data.Repository
             return await matches
                 .OrderBy(m => m.ScheduledStartTime == null)
                 .ThenByDescending(m => m.ScheduledStartTime)
+                .ThenByDescending(m => m.Id)
                 .Skip(pageNumber * pageSize)
                 .Take(pageSize)
                 .Select(m => new MatchListItemDto
                 {
+                    MatchId = m.Id!.Value,
                     HubName = m.Tournament!.Hub != null ? m.Tournament.Hub.Name : string.Empty,
                     TournamentName = m.Tournament!.Name,
                     ScheduledTime = m.ScheduledStartTime,
@@ -685,6 +687,7 @@ namespace GameHubz.Data.Repository
                 .Where(x => x.Id == id)
                 .Select(x => new MatchResultDetailDto
                 {
+                    TournamentStatus = x.Tournament!.Status,
                     Status = x.Status,
                     // Nickname is persisted as "" (entity default) when the user never set one,
                     // so ?? alone leaks the empty string and the mobile modal falls back to its

@@ -128,7 +128,7 @@ public sealed class ProfileMatchQueryTests
                 .Select(m => Outcome(m, userId) == "W")));
 
         var history = legacy.OrderBy(m => m.ScheduledStartTime == null)
-            .ThenByDescending(m => m.ScheduledStartTime).Select(m => HistoryItem(m, userId)).ToList();
+            .ThenByDescending(m => m.ScheduledStartTime).ThenByDescending(m => m.Id).Select(m => HistoryItem(m, userId)).ToList();
         // Check consecutive pages, the null scheduled date, and a page beyond the end.
         for (int page = 0; page <= (count + 3) / 4; page++)
             EqualJson(await repo.GetLastMatchesByUserId(userId, 4, page), history.Skip(page * 4).Take(4).ToList());
@@ -425,6 +425,7 @@ public sealed class ProfileMatchQueryTests
         var opponent = home ? awayUser : homeUser;
         return new MatchListItemDto
         {
+            MatchId = m.Id!.Value,
             HubName = m.Tournament!.Hub!.Name,
             TournamentName = m.Tournament.Name,
             ScheduledTime = m.ScheduledStartTime,

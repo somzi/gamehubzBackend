@@ -80,6 +80,7 @@ namespace GameHubz.Data.Repository
                 .Select(tm => new TeamMatchDetailsProjection
                 {
                     TeamMatchId = tm.Id!.Value,
+                    TournamentStatus = tm.Tournament!.Status,
                     Status = tm.Status,
                     WinnerTeamParticipantId = tm.WinnerTeamParticipantId,
                     HomeTeamParticipantId = tm.HomeTeamParticipantId,

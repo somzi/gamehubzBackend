@@ -31,6 +31,63 @@ namespace GameHubz.Logic.Test.Bracket;
 [TestFixture]
 public class TournamentStatusRaceTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task CancelledTournament_RejectsScheduleChangesAndPreservesPlayedHistory(bool deletedHub)
+    {
+        var h = new BracketTestHarness(useSqlite: true);
+        var tid = await h.SeedSoloTournamentAsync(TournamentFormat.League, 4);
+        await h.NewService().GenerateLeagueTournament(tid);
+        var games = h.Matches(tid).Where(m => m.RoundNumber == 1).ToList();
+        var played = games[0];
+        var home = h.ParticipantUserId(played.HomeParticipantId!.Value);
+        var away = h.ParticipantUserId(played.AwayParticipantId!.Value);
+        using var ctx = h.ReadContext();
+        var factory = new TestUnitOfWorkFactory(ctx, new LocalizationServiceFactory().CreateService());
+        var profile = new UserProfileService(null!, factory, null!, null!, h.Cache, null!);
+        foreach (var id in new[] { home, away })
+        {
+            Assert.That((await profile.GetStatsV2(id)).Stats?.TotalMatches, Is.Zero);
+            Assert.That((await profile.GetStats(id)).Stats?.TotalMatches, Is.Zero);
+            Assert.That(await profile.GetMatches(id, 0), Is.Empty);
+        }
+        await h.NewService().UpdateMatchResult(new MatchResultDto
+            { MatchId = played.Id!.Value, TournamentId = tid, HomeScore = 3, AwayScore = 1 });
+        Assert.That((await profile.GetStatsV2(home)).Stats?.Wins, Is.EqualTo(1));
+        Assert.That((await profile.GetStatsV2(away)).Stats?.Losses, Is.EqualTo(1));
+        Assert.That((await profile.GetStats(home)).Stats?.Wins, Is.EqualTo(1));
+        Assert.That((await profile.GetTournaments(home, 0)).Items.Single().Status, Is.EqualTo(TournamentStatus.InProgress));
+        Assert.That((await profile.GetMatches(away, 0)).Single().UserScore, Is.EqualTo(1));
+
+        var other = games[1];
+        var user = h.ParticipantUserId(other.HomeParticipantId!.Value);
+        var matchId = other.Id!.Value;
+        await h.NewMatchServiceAsUser(user).SetScheduled(matchId);
+        var original = h.Match(matchId);
+        if (deletedHub)
+        {
+            await ctx.Set<HubEntity>().ExecuteUpdateAsync(s => s.SetProperty(hub => hub.IsDeleted, true));
+            await h.NewTournamentService().CancelTournamentsForDeletedHubs(default);
+        }
+        else await h.NewLifecycleTournamentService().CancelTournament(tid);
+        Assert.That(h.Tournament(tid).Status, Is.EqualTo(TournamentStatus.Cancelled));
+        Assert.That((await profile.GetTournaments(home, 0)).Items.Single().Status, Is.EqualTo(TournamentStatus.Cancelled));
+        var detail = await factory.CreateAppUnitOfWork().MatchRepository.GetWithEvidence(played.Id.Value);
+        Assert.That(detail?.TournamentStatus, Is.EqualTo(TournamentStatus.Cancelled));
+        Assert.ThrowsAsync<BusinessRuleException>(() => h.NewMatchServiceAsUser(user).SetScheduled(matchId));
+        Assert.ThrowsAsync<BusinessRuleException>(() => h.NewMatchServiceAsUser(user).SetAvailability(matchId, [DateTime.UtcNow.AddHours(1)]));
+        Assert.ThrowsAsync<BusinessRuleException>(() => h.NewMatchServiceAsUser(BracketTestHarness.OwnerUserId, "Admin").ClearSchedule(matchId));
+        Assert.ThrowsAsync<BusinessRuleException>(() => h.NewMatchServiceAsUser(user).CheckIn(matchId));
+        Assert.That(h.Match(matchId).ScheduledStartTime, Is.EqualTo(original.ScheduledStartTime));
+        Assert.That(h.Match(matchId).HomeSlotsJson, Is.EqualTo(original.HomeSlotsJson));
+        var fresh = new UserProfileService(null!, factory, null!, null!, new FakeCacheService(), null!);
+        foreach (var id in new[] { home, away })
+        {
+            Assert.That((await fresh.GetMatches(id, 0)).Single().MatchId, Is.EqualTo(played.Id));
+            Assert.That((await fresh.GetStatsV2(id)).Stats?.TotalMatches, Is.EqualTo(1));
+        }
+    }
+
     [TestCase(true)]
     [TestCase(false)]
     public async Task WalkoverWaitingForLock_PreservesCommittedScoreAndBothProfiles(bool wholeRound)

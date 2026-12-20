@@ -6,6 +6,8 @@ namespace GameHubz.DataModels.Models
 {
     public class MatchResultDetailDto
     {
+        public TournamentStatus TournamentStatus { get; set; }
+
         /// <summary>Effective Best-of for this match: its own override, or the tournament default.</summary>
         public int BestOf { get; set; } = 1;
 

@@ -216,7 +216,7 @@ namespace GameHubz.Logic.Services
             if (match == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
 
             var outcome = await WithCurrentMatchAsync(match,
-                current => SaveAvailabilityAsync(current, user, selectedSlots));
+                (current, _) => SaveAvailabilityAsync(current, user, selectedSlots));
             match = outcome.Match;
             bool isHome = outcome.IsHome;
             bool justScheduled = outcome.JustScheduled;
@@ -339,7 +339,7 @@ namespace GameHubz.Logic.Services
         // after acquiring that same lock, reject a changed pairing, and keep the lock until all
         // writes finish. Using the fresh entity also preserves schedule/check-in changes made while
         // this request waited. Team games include the nominated users in the identity check.
-        private async Task<T> WithCurrentMatchAsync<T>(MatchEntity expected, Func<MatchEntity, Task<T>> write)
+        private async Task<T> WithCurrentMatchAsync<T>(MatchEntity expected, Func<MatchEntity, TournamentApprovalContext, Task<T>> write)
         {
             await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(expected.TournamentId);
             try
@@ -353,7 +353,12 @@ namespace GameHubz.Logic.Services
                     || current.AwayUserId != expected.AwayUserId)
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchParticipantsChanged"]);
 
-                return await write(current);
+                // Cancellation and finalization share this lock. A previously opened match may now be archived.
+                var settings = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(current.TournamentId);
+                if (settings?.CanScheduleMatches != true)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNoLongerRunning"]);
+
+                return await write(current, settings);
             }
             finally
             {
@@ -420,7 +425,7 @@ namespace GameHubz.Logic.Services
             var match = await this.AppUnitOfWork.MatchRepository.GetWithParticipants(matchId)
                 ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
 
-            await WithCurrentMatchAsync(match, async current =>
+            await WithCurrentMatchAsync(match, async (current, settings) =>
             {
                 // Forcing Scheduled is restricted to the current participants or a tournament admin.
                 if (!IsMatchParticipant(current, user.UserId)
@@ -430,8 +435,7 @@ namespace GameHubz.Logic.Services
                 ThrowIfMatchDecided(current);
 
                 // The organizer can require every kick-off to come from the in-app calendar.
-                var settings = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(current.TournamentId);
-                if (settings?.AllowScheduleOutsideApp == false)
+                if (!settings.AllowScheduleOutsideApp)
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.ScheduleOutsideAppDisabled"]);
 
                 // An agreement outside the app is bookkeeping, not a kick-off the ready-check
@@ -508,7 +512,7 @@ namespace GameHubz.Logic.Services
             var match = await this.AppUnitOfWork.MatchRepository.GetWithParticipants(matchId)
                 ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
 
-            match = await WithCurrentMatchAsync(match, async current =>
+            match = await WithCurrentMatchAsync(match, async (current, _) =>
             {
                 // A player cannot cancel an agreed time. Check the current fixture under the lock.
                 if (!await this.tournamentAuth.CanManageTournamentAsync(current.TournamentId, user))
@@ -607,7 +611,7 @@ namespace GameHubz.Logic.Services
             var match = await this.AppUnitOfWork.MatchRepository.GetWithParticipants(matchId)
                 ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
 
-            var outcome = await WithCurrentMatchAsync(match, current => SaveCheckInAsync(current, user));
+            var outcome = await WithCurrentMatchAsync(match, (current, settings) => SaveCheckInAsync(current, user, settings));
             match = outcome.Match;
 
             if (outcome.Stamped)
@@ -626,13 +630,9 @@ namespace GameHubz.Logic.Services
         }
 
         private async Task<(MatchEntity Match, int Grace, bool IsHome, bool Stamped)> SaveCheckInAsync(
-            MatchEntity match, TokenUserInfo user)
+            MatchEntity match, TokenUserInfo user, TournamentApprovalContext settings)
         {
             Guid matchId = match.Id!.Value;
-            // GetApprovalContext is the one-query tournament slice the match paths already share;
-            // it carries the ready-check settings alongside the approval / series ones.
-            var settings = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(match.TournamentId)
-                ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNotFound"]);
 
             if (!settings.RequireMatchCheckIn)
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.CheckInNotEnabled"]);

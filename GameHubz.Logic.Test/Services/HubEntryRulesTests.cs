@@ -136,6 +136,40 @@ namespace GameHubz.Logic.Test.Services
             Assert.That(ctx.Set<TournamentParticipantEntity>().Count(p => p.TournamentId == soloCup), Is.Zero);
         }
 
+        [TestCase(false, TournamentStatus.Cancelled)]
+        [TestCase(true, TournamentStatus.Cancelled)]
+        [TestCase(true, TournamentStatus.InProgress)]
+        [TestCase(false, TournamentStatus.Completed)]
+        [TestCase(true, TournamentStatus.Deleted)]
+        public async Task ApprovalAfterClosure_LeavesEntireQueuePending(bool bulk, TournamentStatus status)
+        {
+            var first = await SeedPendingRegistration(soloCup, player);
+            var second = await SeedPendingRegistration(soloCup, mate);
+            using var ctx = harness.ReadContext();
+            await ctx.Set<TournamentEntity>().Where(t => t.Id == soloCup)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.Status, status));
+            var service = As(owner).Registrations;
+            Assert.ThrowsAsync<BusinessRuleException>(() => bulk
+                ? service.ApproveRegistrations([first, second]) : service.ApproveRegistration(first));
+            Assert.That(await ctx.Set<TournamentParticipantEntity>().AnyAsync(p => p.TournamentId == soloCup), Is.False);
+            var queue = await ctx.Set<TournamentRegistrationEntity>().Where(r => r.TournamentId == soloCup)
+                .Select(r => r.Status).ToListAsync();
+            Assert.That(queue, Has.Count.EqualTo(2));
+            Assert.That(queue, Is.All.EqualTo(TournamentRegistrationStatus.Pending));
+        }
+
+        [Test]
+        public async Task BulkApprovalAfterSignUpCloses_BeforeDraw_StillWorks()
+        {
+            var first = await SeedPendingRegistration(soloCup, player);
+            var second = await SeedPendingRegistration(soloCup, mate);
+            using var ctx = harness.ReadContext();
+            await ctx.Set<TournamentEntity>().Where(t => t.Id == soloCup)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.Status, TournamentStatus.RegistrationClosed));
+            await As(owner).Registrations.ApproveRegistrations([first, second]);
+            Assert.That(await ctx.Set<TournamentParticipantEntity>().CountAsync(p => p.TournamentId == soloCup), Is.EqualTo(2));
+        }
+
         [Test]
         public async Task SoloApproval_OfAPlayerWhoIsNotBanned_StillGoesThrough()
         {

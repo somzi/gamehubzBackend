@@ -86,7 +86,8 @@ namespace GameHubz.Logic.Services
 
             // v1 and v2 return different rows for the same user and tab, so they must not share
             // a cache entry.
-            string cacheKey = $"user_feed:{userId}:st:{statusKey}:sch:{includeScheduled}:p:{request.Page}:s:{request.PageSize}";
+            var version = await UserProfileService.GetResultsVersionAsync(cacheService, userId);
+            string cacheKey = $"user_feed:{userId}:st:{statusKey}:sch:{includeScheduled}:p:{request.Page}:s:{request.PageSize}:v:{version}";
 
             var cachedResponse = await cacheService.GetAsync<TournamentPagedResponse>(cacheKey);
             if (cachedResponse != null)
@@ -537,8 +538,19 @@ namespace GameHubz.Logic.Services
                 }
 
                 if (changed)
+                {
                     await InvalidateTournamentCache(id, hubId);
+                    await RefreshParticipantProfilesAsync(id);
+                }
             }
+        }
+
+        private async Task RefreshParticipantProfilesAsync(Guid id)
+        {
+            // Keep the profile list and tournament tabs in sync with the archive immediately.
+            var players = await this.AppUnitOfWork.TournamentParticipantRepository.GetAllUserIdsByTournamentId(id);
+            foreach (var batch in players.Chunk(32))
+                await Task.WhenAll(batch.Select(userId => UserProfileService.InvalidateResultsAsync(cacheService, userId)));
         }
 
         public async Task CancelTournament(Guid id)
@@ -631,6 +643,8 @@ namespace GameHubz.Logic.Services
             }
 
             await InvalidateTournamentCache(id, tournament.HubId!.Value);
+            if (newStatus is TournamentStatus.Cancelled or TournamentStatus.Deleted)
+                await RefreshParticipantProfilesAsync(id);
 
             return tournament;
         }

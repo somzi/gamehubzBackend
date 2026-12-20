@@ -5,6 +5,7 @@ namespace GameHubz.DataModels.Models
     public class TeamMatchDetailsProjection
     {
         public Guid TeamMatchId { get; set; }
+        public TournamentStatus TournamentStatus { get; set; }
         public TeamMatchStatus Status { get; set; }
         public Guid? WinnerTeamParticipantId { get; set; }
         public Guid? HomeTeamParticipantId { get; set; }

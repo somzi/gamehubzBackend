@@ -65,6 +65,8 @@ namespace GameHubz.Logic.Interfaces
         /// </summary>
         Task LockEntry(Guid tournamentId);
 
+        Task<bool> CanApproveRegistrations(Guid tournamentId);
+
         /// <summary>Check under LockEntry before removing the rows that identify players and teams.</summary>
         Task<bool> CanRemoveEntrants(Guid tournamentId);
 

@@ -230,6 +230,14 @@ namespace GameHubz.Logic.Services
             return tournament.Region == RegionType.GLOBAL || tournament.Region == user.Region;
         }
 
+        private async Task LockForApprovalAsync(Guid tournamentId)
+        {
+            // Read after acquiring the same entry lock as cancellation and the draw.
+            await this.AppUnitOfWork.TournamentRepository.LockEntry(tournamentId);
+            if (!await this.AppUnitOfWork.TournamentRepository.CanApproveRegistrations(tournamentId))
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RegistrationNotOpen"]);
+        }
+
         public async Task ApproveRegistration(Guid registrationId)
         {
             var tournamentRegistration = await this.AppUnitOfWork.TournamentRegistrationRepository.GetWithTournament(registrationId);
@@ -261,7 +269,7 @@ namespace GameHubz.Logic.Services
             // when a player accepts an invite (or a second manager approves) at the same moment.
             await this.AppUnitOfWork.ExecuteInTransactionAsync(async () =>
             {
-                await this.AppUnitOfWork.TournamentRepository.LockEntry(tournamentRegistration.TournamentId!.Value);
+                await LockForApprovalAsync(tournamentRegistration.TournamentId!.Value);
 
                 if (!alreadyParticipant)
                 {
@@ -281,6 +289,7 @@ namespace GameHubz.Logic.Services
 
             if (tournamentRegistration.UserId.HasValue)
             {
+                await UserProfileService.InvalidateResultsAsync(cacheService, tournamentRegistration.UserId.Value);
                 // Approving registration affects this user's feed across every status / page.
                 await cacheService.RemoveByPatternAsync($"user_feed:{tournamentRegistration.UserId}:*");
                 await cacheService.RemoveAsync($"tournament:{tournamentRegistration.TournamentId}");
@@ -398,7 +407,7 @@ namespace GameHubz.Logic.Services
             // Same entry lock and fresh count as a single approval (see ApproveRegistration).
             await this.AppUnitOfWork.ExecuteInTransactionAsync(async () =>
             {
-                await this.AppUnitOfWork.TournamentRepository.LockEntry(tournamentIds[0]!.Value);
+                await LockForApprovalAsync(tournamentIds[0]!.Value);
                 await this.EnsureRoomFor(tournamentIds[0]!.Value, tournament?.MaxPlayers, registrationsToMaterialize.Count);
 
                 foreach (var registration in tournamentRegistration)
@@ -419,7 +428,7 @@ namespace GameHubz.Logic.Services
             {
                 if (registration.UserId.HasValue)
                 {
-                    await cacheService.RemoveAsync($"player_stats:{registration.UserId}");
+                    await UserProfileService.InvalidateResultsAsync(cacheService, registration.UserId.Value);
                     // Approval changes which feeds this user sees the tournament under.
                     await cacheService.RemoveByPatternAsync($"user_feed:{registration.UserId}:*");
                 }
@@ -626,7 +635,7 @@ namespace GameHubz.Logic.Services
         /// <summary>The caches an approval flushes (see ApproveRegistration), for a player admitted by invite.</summary>
         internal async Task InvalidateAfterAdmission(Guid tournamentId, Guid userId)
         {
-            await cacheService.RemoveAsync($"player_stats:{userId}");
+            await UserProfileService.InvalidateResultsAsync(cacheService, userId);
             await cacheService.RemoveByPatternAsync($"user_feed:{userId}:*");
             await cacheService.RemoveAsync($"tournament:{tournamentId}");
             await cacheService.RemoveByPatternAsync($"bracket:{tournamentId}:*");

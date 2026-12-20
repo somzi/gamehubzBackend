@@ -894,8 +894,7 @@ namespace GameHubz.Logic.Services
             // incoming one inherits it.
             foreach (var userId in new[] { outgoingUserId, incomingUserId })
             {
-                await cacheService.RemoveAsync($"player_stats:{userId}");
-                await cacheService.RemoveAsync($"player_stats_v2:{userId}");
+                await UserProfileService.InvalidateResultsAsync(cacheService, userId);
                 await cacheService.RemoveAsync($"user_profile:{userId}");
                 await cacheService.RemoveByPatternAsync($"user_matches:{userId}:*");
                 await cacheService.RemoveByPatternAsync($"user_profile_tournaments:{userId}:*");

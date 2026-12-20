@@ -2,6 +2,7 @@
 {
     public class MatchListItemDto
     {
+        public Guid MatchId { get; set; }
         public string TournamentName { get; set; } = string.Empty;
         public string HubName { get; set; } = string.Empty;
         public DateTime? ScheduledTime { get; set; }
