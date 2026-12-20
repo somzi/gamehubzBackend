@@ -31,6 +31,51 @@ namespace GameHubz.Logic.Test.Bracket;
 [TestFixture]
 public class TournamentStatusRaceTests
 {
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task WalkoverWaitingForLock_PreservesCommittedScoreAndBothProfiles(bool wholeRound)
+    {
+        var h = new BracketTestHarness(useSqlite: true);
+        var tid = await h.SeedSoloTournamentAsync(TournamentFormat.League, 4);
+        await h.NewService().GenerateLeagueTournament(tid);
+        var match = h.Matches(tid).First(m => m.RoundNumber == 1);
+        var id = match.Id!.Value;
+        var gate = new ResultGate();
+        using var intercepted = Intercepted(h, gate);
+        var service = ResultService(h, intercepted);
+        var round = wholeRound ? service.ApplyRoundWalkover(match.TournamentStageId!.Value, 1) : null;
+        Task close = (Task?)round ?? service.ApplyDoubleWalkover(id);
+        try
+        {
+            await Task.WhenAny(gate.Entered.Task, close).WaitAsync(TimeSpan.FromSeconds(15));
+            if (close.IsCompleted) await close;
+            Assert.That(gate.Entered.Task.IsCompleted, Is.True);
+            await h.NewService().UpdateMatchResult(new MatchResultDto
+            {
+                MatchId = id, TournamentId = tid, HomeScore = 3, AwayScore = 1,
+            });
+        }
+        finally { gate.Resume.TrySetResult(); }
+
+        if (round != null)
+            Assert.That((await round).Closed, Is.EqualTo(1), "only the other fixture is unplayed");
+        else
+            Assert.ThrowsAsync<BusinessRuleException>(async () => await close);
+
+        Assert.That(h.Match(id).Status, Is.EqualTo(MatchStatus.Completed));
+        using var ctx = h.ReadContext();
+        var repo = new TestUnitOfWorkFactory(ctx, new LocalizationServiceFactory().CreateService())
+            .CreateAppUnitOfWork().MatchRepository;
+        foreach (var home in new[] { true, false })
+        {
+            var userId = h.ParticipantUserId((home ? match.HomeParticipantId : match.AwayParticipantId)!.Value);
+            var stats = await repo.GetStatsByUserId(userId);
+            var row = (await repo.GetLastMatchesByUserId(userId, 10, 0)).Single();
+            Assert.That((stats.TotalMatches, stats.Wins, stats.Losses), Is.EqualTo(home ? (1, 1, 0) : (1, 0, 1)));
+            Assert.That((row.UserScore, row.OpponentScore), Is.EqualTo(home ? (3, 1) : (1, 3)));
+        }
+    }
+
     [Test]
     public async Task OpenRegistrationLoadedBeforeStart_IsRefused_AndTheStartStands()
     {

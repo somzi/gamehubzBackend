@@ -105,25 +105,28 @@ namespace GameHubz.Logic.Services
             // managers. Without this check any authenticated user could remove any player.
             await this.EnsureCanManageTournament(tournamentId);
 
-            // Remove every participant and registration row for this user, not just the first.
-            // Duplicate rows used to exist (a registration approved more than once), and the old
-            // single-row FirstAsync lookups threw "Sequence contains no elements" as soon as one
-            // side was already gone — which made the leftover duplicates impossible to remove from
-            // the UI. Deleting the full set is also how those legacy duplicates get cleaned up.
-            var participants = await this.AppUnitOfWork.TournamentParticipantRepository.GetAllByTournamentAndUser(tournamentId, userId);
-            var registrations = await this.AppUnitOfWork.TournamentRegistrationRepository.GetAllByTournamentAndUser(tournamentId, userId);
-
-            foreach (var participant in participants)
+            await TournamentRoster.RemoveBeforeDrawAsync(this, tournamentId, async () =>
             {
-                await this.AppUnitOfWork.TournamentParticipantRepository.HardDeleteEntity(participant);
-            }
+                // Remove every participant and registration row for this user, not just the first.
+                // Duplicate rows used to exist (a registration approved more than once), and the old
+                // single-row FirstAsync lookups threw "Sequence contains no elements" as soon as one
+                // side was already gone — which made the leftover duplicates impossible to remove from
+                // the UI. Deleting the full set is also how those legacy duplicates get cleaned up.
+                var participants = await this.AppUnitOfWork.TournamentParticipantRepository.GetAllByTournamentAndUser(tournamentId, userId);
+                var registrations = await this.AppUnitOfWork.TournamentRegistrationRepository.GetAllByTournamentAndUser(tournamentId, userId);
 
-            foreach (var registration in registrations)
-            {
-                await this.AppUnitOfWork.TournamentRegistrationRepository.HardDeleteEntity(registration);
-            }
+                foreach (var participant in participants)
+                {
+                    await this.AppUnitOfWork.TournamentParticipantRepository.HardDeleteEntity(participant);
+                }
 
-            await this.SaveAsync();
+                foreach (var registration in registrations)
+                {
+                    await this.AppUnitOfWork.TournamentRegistrationRepository.HardDeleteEntity(registration);
+                }
+
+                await this.SaveAsync();
+            });
 
             await cacheService.RemoveAsync($"tournament_participants:{tournamentId}");
         }
@@ -133,25 +136,28 @@ namespace GameHubz.Logic.Services
             // F36: removing a team rewrites the bracket inputs — managers only.
             await this.EnsureCanManageTournament(tournamentId);
 
-            var team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
-            if (team == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
-
-            foreach (var member in team.Members)
+            await TournamentRoster.RemoveBeforeDrawAsync(this, tournamentId, async () =>
             {
-                await this.AppUnitOfWork.TournamentTeamMemberRepository.SoftDeleteEntity(member, this.UserContextReader);
-            }
+                var team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
+                if (team == null || team.TournamentId != tournamentId) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
 
-            await this.AppUnitOfWork.TournamentTeamRepository.SoftDeleteEntity(team, this.UserContextReader);
+                foreach (var member in team.Members)
+                {
+                    await this.AppUnitOfWork.TournamentTeamMemberRepository.SoftDeleteEntity(member, this.UserContextReader);
+                }
 
-            var participant = await this.AppUnitOfWork.TournamentParticipantRepository.GetByTeamId(teamId);
-            if (participant != null)
-                await this.AppUnitOfWork.TournamentParticipantRepository.HardDeleteEntity(participant);
+                await this.AppUnitOfWork.TournamentTeamRepository.SoftDeleteEntity(team, this.UserContextReader);
 
-            var registration = await this.AppUnitOfWork.TournamentRegistrationRepository.GetByTeamId(teamId);
-            if (registration != null)
-                await this.AppUnitOfWork.TournamentRegistrationRepository.HardDeleteEntity(registration);
+                var participant = await this.AppUnitOfWork.TournamentParticipantRepository.GetByTeamId(teamId);
+                if (participant != null)
+                    await this.AppUnitOfWork.TournamentParticipantRepository.HardDeleteEntity(participant);
 
-            await this.SaveAsync();
+                var registration = await this.AppUnitOfWork.TournamentRegistrationRepository.GetByTeamId(teamId);
+                if (registration != null)
+                    await this.AppUnitOfWork.TournamentRegistrationRepository.HardDeleteEntity(registration);
+
+                await this.SaveAsync();
+            });
 
             await cacheService.RemoveAsync($"tournament_participants:{tournamentId}");
         }

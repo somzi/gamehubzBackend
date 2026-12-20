@@ -7,6 +7,9 @@ using NUnit.Framework;
 using GameHubz.DataModels.Enums;
 using GameHubz.DataModels.Models;
 using GameHubz.Logic.Exceptions;
+using GameHubz.Logic.Test.Factories;
+using GameHubz.DataModels.Domain;
+using Microsoft.EntityFrameworkCore;
 
 namespace GameHubz.Logic.Test.Bracket
 {
@@ -18,6 +21,68 @@ namespace GameHubz.Logic.Test.Bracket
     [TestFixture]
     internal sealed class RoundWalkoverTests
     {
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task PlayedSeries_CannotBeRescheduledOrClearedByWalkover(bool legacyScheduled)
+        {
+            var h = new BracketTestHarness(useSqlite: true);
+            var tid = await h.SeedSoloTournamentAsync(TournamentFormat.SingleElimination, 4, bestOf: 3);
+            await h.NewService().GenerateSingleEliminationBracket(tid);
+            var m = h.Matches(tid).First(x => x.RoundNumber == 1);
+            var id = m.Id!.Value;
+            var user = h.ParticipantUserId(m.HomeParticipantId!.Value);
+            await h.NewService().UpdateMatchSeriesResult(new MatchSeriesResultDto
+            {
+                MatchId = id, TournamentId = tid,
+                Games = Enumerable.Range(0, 3).Select(score => new SeriesGame
+                    { HomeScore = score, AwayScore = score, SeriesNumber = 1 }).ToList(),
+            });
+            var parked = h.Match(id);
+            Assert.That(parked.Status, Is.EqualTo(MatchStatus.TieBreakRequired));
+            Assert.That(parked.Games, Has.Count.EqualTo(3));
+
+            using var ctx = h.ReadContext();
+            if (legacyScheduled)
+            {
+                // Older clients could force Scheduled on a parked series without clearing its games.
+                await ctx.Set<MatchEntity>().Where(x => x.Id == id)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, MatchStatus.Scheduled)
+                        .SetProperty(x => x.HomeCheckedInOn, DateTime.UtcNow));
+                Assert.That(await h.NewService().ApplyCheckInForfeit(id, homeWins: true), Is.False);
+            }
+            else
+            {
+                Assert.ThrowsAsync<BusinessRuleException>(() => h.NewMatchServiceAsUser(user).SetScheduled(id));
+                Assert.ThrowsAsync<BusinessRuleException>(() => h.NewMatchServiceAsUser(user).SetAvailability(id, [DateTime.UtcNow.AddHours(1)]));
+                var repo = new TestUnitOfWorkFactory(ctx, new LocalizationServiceFactory().CreateService())
+                    .CreateAppUnitOfWork().MatchRepository;
+                Assert.That(await repo.TrySetScheduled(id, DateTime.UtcNow, user), Is.False);
+                Assert.That(await repo.TrySaveAvailabilitySlots(id, true, "[]", DateTime.UtcNow), Is.False);
+            }
+
+            Assert.ThrowsAsync<BusinessRuleException>(() => h.NewService().ApplyDoubleWalkover(id));
+            var result = await h.NewService().ApplyRoundWalkover(m.TournamentStageId!.Value, 1);
+            Assert.That((result.Closed, result.Skipped), Is.EqualTo((1, 1)));
+            var after = h.Match(id);
+            Assert.That(after.Status, Is.EqualTo(legacyScheduled ? MatchStatus.Scheduled : MatchStatus.TieBreakRequired));
+            Assert.That(after.GamesJson, Is.EqualTo(parked.GamesJson));
+            if (legacyScheduled) return;
+
+            // Completing the tiebreak must still work and the whole series counts as one match.
+            await h.NewService().UpdateMatchSeriesResult(new MatchSeriesResultDto
+            {
+                MatchId = id, TournamentId = tid,
+                Games = [.. after.Games,
+                    new SeriesGame { HomeScore = 3, AwayScore = 1, SeriesNumber = 2 },
+                    new SeriesGame { HomeScore = 2, AwayScore = 0, SeriesNumber = 2 }],
+            });
+            Assert.That(h.Match(id).Games, Has.Count.EqualTo(5));
+            var profiles = new TestUnitOfWorkFactory(ctx, new LocalizationServiceFactory().CreateService())
+                .CreateAppUnitOfWork().MatchRepository;
+            Assert.That((await profiles.GetStatsByUserId(user)).Wins, Is.EqualTo(1));
+            Assert.That((await profiles.GetLastMatchesByUserId(user, 10, 0)).Single().UserScore, Is.EqualTo(2));
+        }
+
         [Test]
         public async Task RoundWalkover_League_ClosesOnlyTheUnplayedFixtures_AndUnlocksTheNextRound()
         {

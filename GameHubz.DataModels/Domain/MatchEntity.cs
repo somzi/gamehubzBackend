@@ -102,6 +102,13 @@ namespace GameHubz.DataModels.Domain
         // once a game exists, BestOf for this match can no longer change.
         public string? GamesJson { get; set; }
 
+        // Older scheduling writes could change a parked series to Scheduled while leaving its
+        // games intact. Protect the recorded play even when the status alone is misleading.
+        [NotMapped, System.Text.Json.Serialization.JsonIgnore]
+        public bool HasRecordedPlay => Status == MatchStatus.TieBreakRequired
+            || HomeUserScore.HasValue || AwayUserScore.HasValue
+            || (!string.IsNullOrEmpty(GamesJson) && GamesJson != "[]");
+
         // The same list carried by a pending proposal in result-approval tournaments, so approving
         // replays the exact series the participant reported rather than just its headline score.
         public string? ProposedGamesJson { get; set; }

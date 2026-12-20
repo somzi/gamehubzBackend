@@ -130,6 +130,33 @@ public sealed class RepositoryCollectionQueryTests
     }
 
     [Test]
+    public async Task ExistingBracketAndTiebreak_RejectDestructiveWritesAtRepositoryLevel()
+    {
+        await Seed(0);
+        var tid = tournament.Id!.Value;
+        var id = soloMatch.Id!.Value;
+        var repo = Repo<TournamentRepository>();
+        if (usePostgres) await repo.LockEntry(tid);
+        Assert.That(await repo.CanRemoveEntrants(tid), Is.False, "existing draw despite draft status");
+
+        var matches = Repo<MatchRepository>();
+        await context.Set<MatchEntity>().Where(m => m.Id == id)
+            .ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, MatchStatus.TieBreakRequired));
+        Assert.That(await matches.TrySetScheduled(id, DateTime.UtcNow, homeUser.Id!.Value), Is.False);
+        Assert.That(await matches.TrySaveAvailabilitySlots(id, true, "[]", DateTime.UtcNow), Is.False);
+
+        const string games = "[{\"HomeScore\":1,\"AwayScore\":1,\"SeriesNumber\":1}]";
+        await context.Set<MatchEntity>().Where(m => m.Id == id)
+            .ExecuteUpdateAsync(s => s.SetProperty(m => m.Status, MatchStatus.Scheduled)
+                .SetProperty(m => m.GamesJson, games));
+        Assert.That(await matches.TryClearSchedule(id, DateTime.UtcNow, homeUser.Id.Value), Is.False);
+        Assert.That(await matches.TrySetScheduled(id, DateTime.UtcNow, homeUser.Id.Value), Is.False);
+        var stored = await context.Set<MatchEntity>().AsNoTracking().SingleAsync(m => m.Id == id);
+        Assert.That(stored.GamesJson, Is.EqualTo(games));
+        Assert.That(stored.Status, Is.EqualTo(MatchStatus.Scheduled));
+    }
+
+    [Test]
     public async Task TeamDetails_WithoutAssignedTeamsOrSubMatches_KeepEmptyCollections()
     {
         if (!usePostgres)

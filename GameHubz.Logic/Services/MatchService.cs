@@ -368,6 +368,9 @@ namespace GameHubz.Logic.Services
 
             if (match.Status == MatchStatus.NoShow)
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchClosedNoShow"]);
+
+            if (match.HasRecordedPlay)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
         }
 
         // F109: the opponent's push token is resolved here (awaited, while the request-scoped DbContext
@@ -513,6 +516,8 @@ namespace GameHubz.Logic.Services
 
                 if (current.Status != MatchStatus.Scheduled)
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotScheduled"]);
+
+                ThrowIfMatchDecided(current);
 
                 // Both offered lists and all check-in state belong to the cancelled kick-off.
                 // Clear only those columns, so unrelated concurrent writes are not overwritten.

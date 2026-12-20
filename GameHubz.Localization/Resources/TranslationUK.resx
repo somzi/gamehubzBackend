@@ -334,4 +334,6 @@
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>Запит допомоги адміністратора позначено як вирішений.</value></data>
   <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Перед видаленням хабу завершіть або скасуйте всі активні турніри.</value></data>
+  <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Для цього матчу вже записано або запропоновано результат. Спочатку вирішіть питання з результатом.</value></data>
+  <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Видаляти гравців і команди можна лише до початку турніру, поки дозволено зміни.</value></data>
 </root>

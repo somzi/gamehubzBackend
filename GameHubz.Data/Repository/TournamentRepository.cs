@@ -156,6 +156,16 @@ namespace GameHubz.Data.Repository
             entry.Property(t => t.WinnerTeamId).IsModified = false;
         }
 
+        // A legacy tournament can have a pre-start status despite already having fixtures. Keep the
+        // participant rows referenced by those games, even if the status alone would allow removal.
+        public Task<bool> CanRemoveEntrants(Guid tournamentId) =>
+            this.BaseDbSet().AnyAsync(t => t.Id == tournamentId
+                && (t.Status == TournamentStatus.Draft || t.Status == TournamentStatus.RegistrationOpen
+                    || t.Status == TournamentStatus.RegistrationClosed)
+                && t.WinnerTeamId == null && t.WinnerUserId == null
+                && !t.TournamentStages!.Any()
+                && !this.ContextBase.Set<MatchEntity>().Any(m => m.TournamentId == tournamentId));
+
         public async Task LockEntry(Guid tournamentId)
         {
             // Its own key space (not the advancement lock's), so a sign-up never waits on bracket work.

@@ -3155,6 +3155,25 @@ namespace GameHubz.Logic.Services
             await GetWritableResultContext(tournamentId);
         }
 
+        // A report may have landed while this single-fixture walkover waited for the same lock.
+        // Revalidate the current row before clearing anything, just like the round-wide operation.
+        private async Task<MatchEntity> ReloadForWalkoverAsync(MatchEntity expected)
+        {
+            await EnsureTournamentStillRunningAsync(expected.TournamentId);
+            var current = await this.AppUnitOfWork.MatchRepository.GetWithStage(expected.Id!.Value)
+                ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
+            if (current.TournamentId != expected.TournamentId || current.TournamentStageId != expected.TournamentStageId
+                || current.HomeParticipantId != expected.HomeParticipantId || current.AwayParticipantId != expected.AwayParticipantId
+                || current.HomeUserId != expected.HomeUserId || current.AwayUserId != expected.AwayUserId
+                || current.HomeParticipant?.UserId != expected.HomeParticipant?.UserId
+                || current.AwayParticipant?.UserId != expected.AwayParticipant?.UserId)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchParticipantsChanged"]);
+
+            var error = GetDoubleWalkoverValidationError(current);
+            if (error != null) throw new BusinessRuleException(error);
+            return current;
+        }
+
         // A real result landing on a NoShow (double-walkover) team game: if the closed game already
         // finalized the parent team match (a void, a winner decided from the other games, or a
         // tie-break), reopen the parent first — the same revert primitives the completed-sub edit
@@ -3806,7 +3825,7 @@ namespace GameHubz.Logic.Services
                 await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(match.TournamentId);
                 try
                 {
-                    await EnsureTournamentStillRunningAsync(match.TournamentId);
+                    match = await ReloadForWalkoverAsync(match);
 
                     // Close the match with no winner. A Completed elimination match with no
                     // WinnerParticipantId is the codebase's existing "dead feeder" signal (see
@@ -3884,6 +3903,9 @@ namespace GameHubz.Logic.Services
             if (match.Status == MatchStatus.NoShow)
                 return this.LocalizationService["BusinessRule.MatchClosedNoShow"];
 
+            if (match.HasRecordedPlay || match.ProposedByUserId.HasValue)
+                return this.LocalizationService["BusinessRule.MatchHasRecordedPlay"];
+
             if (!match.HomeParticipantId.HasValue || !match.AwayParticipantId.HasValue)
                 return this.LocalizationService["BusinessRule.DoubleWalkoverNeedsBoth"];
 
@@ -3925,6 +3947,7 @@ namespace GameHubz.Logic.Services
             var match = await this.AppUnitOfWork.MatchRepository.GetWithStage(matchId);
             if (match == null) return false;
             if (match.Status != MatchStatus.Scheduled
+                || match.HasRecordedPlay
                 || match.CheckInResolvedOn.HasValue
                 || match.ProposedByUserId.HasValue)
                 return false;
@@ -4058,7 +4081,7 @@ namespace GameHubz.Logic.Services
             await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(match.TournamentId);
             try
             {
-                await EnsureTournamentStillRunningAsync(match.TournamentId);
+                match = await ReloadForWalkoverAsync(match);
 
                 match.Status = MatchStatus.NoShow;
                 ClearSeriesResult(match);
@@ -4100,7 +4123,7 @@ namespace GameHubz.Logic.Services
             await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(match.TournamentId);
             try
             {
-                await EnsureTournamentStillRunningAsync(match.TournamentId);
+                match = await ReloadForWalkoverAsync(match);
 
                 match.Status = MatchStatus.NoShow;
                 ClearSeriesResult(match);
@@ -4172,7 +4195,7 @@ namespace GameHubz.Logic.Services
             await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(match.TournamentId);
             try
             {
-                await EnsureTournamentStillRunningAsync(match.TournamentId);
+                match = await ReloadForWalkoverAsync(match);
 
                 match.Status = MatchStatus.NoShow;
                 ClearSeriesResult(match);
@@ -4277,37 +4300,39 @@ namespace GameHubz.Logic.Services
             if (!isGroupMachinery && !IsElimination(stage.Type))
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.DoubleWalkoverEliminationOnly"]);
 
-            // Committed state only: the tracker may still hold instances from an earlier call on this
-            // unit of work, and every row below is about to be attached and rewritten.
-            this.AppUnitOfWork.MatchRepository.DetachAll();
-            var roundMatches = await this.AppUnitOfWork.MatchRepository
-                .GetByStageAndRoundWithParticipants(stageId, roundNumber);
-
-            var open = roundMatches
-                .Where(m => m.Status != MatchStatus.Completed && m.Status != MatchStatus.NoShow)
-                .ToList();
-            var eligible = open.Where(m => IsRoundWalkoverCandidate(m, isGroupMachinery)).ToList();
-
-            // Skipped counts what the organizer SEES, so the games of an untouched team tie collapse
-            // back into the one fixture they belong to.
-            var closedIds = eligible.Select(m => m.Id!.Value).ToHashSet();
-            var result = new RoundWalkoverResultDto
-            {
-                Closed = eligible.Count,
-                Skipped = open.Where(m => !closedIds.Contains(m.Id!.Value))
-                    .Select(m => m.TeamMatchId ?? m.Id!.Value)
-                    .Distinct()
-                    .Count(),
-            };
-
-            if (eligible.Count == 0) return result;
-
-            // Serialised per tournament exactly like FinalizeMatchResult: closing the round and the
-            // advancement it forces is check-then-act over many rows and must not race a report.
+            // Determine eligibility only after any earlier result writer has committed and released
+            // the lock. An unplayed fixture from a pre-lock snapshot may now carry a real score.
+            List<MatchEntity> eligible;
+            RoundWalkoverResultDto result;
             await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(tournamentId);
             try
             {
                 await EnsureTournamentStillRunningAsync(tournamentId);
+
+                // Committed state only: the tracker may still hold instances from an earlier call on this
+                // unit of work, and every row below is about to be attached and rewritten.
+                this.AppUnitOfWork.MatchRepository.DetachAll();
+                var roundMatches = await this.AppUnitOfWork.MatchRepository
+                    .GetByStageAndRoundWithParticipants(stageId, roundNumber);
+
+                var open = roundMatches
+                    .Where(m => m.Status != MatchStatus.Completed && m.Status != MatchStatus.NoShow)
+                    .ToList();
+                eligible = open.Where(m => IsRoundWalkoverCandidate(m, isGroupMachinery)).ToList();
+
+                // Skipped counts what the organizer SEES, so the games of an untouched team tie collapse
+                // back into the one fixture they belong to.
+                var closedIds = eligible.Select(m => m.Id!.Value).ToHashSet();
+                result = new RoundWalkoverResultDto
+                {
+                    Closed = eligible.Count,
+                    Skipped = open.Where(m => !closedIds.Contains(m.Id!.Value))
+                        .Select(m => m.TeamMatchId ?? m.Id!.Value)
+                        .Distinct()
+                        .Count(),
+                };
+
+                if (eligible.Count == 0) return result;
 
                 foreach (var match in eligible)
                 {
@@ -4388,7 +4413,7 @@ namespace GameHubz.Logic.Services
         private bool IsRoundWalkoverCandidate(MatchEntity match, bool isGroupMachinery)
         {
             if (match.Status == MatchStatus.Completed || match.Status == MatchStatus.NoShow) return false;
-            if (match.Status == MatchStatus.TieBreakRequired) return false;
+            if (match.HasRecordedPlay) return false;
             if (match.ProposedByUserId.HasValue) return false;
             if (!match.HomeParticipantId.HasValue || !match.AwayParticipantId.HasValue) return false;
 

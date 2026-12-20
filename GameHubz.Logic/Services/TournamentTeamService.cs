@@ -119,21 +119,28 @@ namespace GameHubz.Logic.Services
         {
             var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
-            var team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
-            if (team == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
-
-            if (team.CaptainUserId != user.UserId)
+            var snapshot = await this.AppUnitOfWork.TournamentTeamRepository.ShallowGetById(teamId);
+            if (snapshot?.TournamentId is not Guid tournamentId)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
+            if (snapshot.CaptainUserId != user.UserId)
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyCaptainDeleteTeam"]);
 
-            foreach (var member in team.Members)
+            await TournamentRoster.RemoveBeforeDrawAsync(this, tournamentId, async () =>
             {
-                await this.AppUnitOfWork.TournamentTeamMemberRepository.SoftDeleteEntity(member, this.UserContextReader);
-            }
+                var team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
+                if (team == null || team.TournamentId != tournamentId)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
+                if (team.CaptainUserId != user.UserId)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyCaptainDeleteTeam"]);
 
-            await this.AppUnitOfWork.TournamentTeamRepository.SoftDeleteEntity(team, this.UserContextReader);
-            await this.SaveAsync();
+                foreach (var member in team.Members)
+                    await this.AppUnitOfWork.TournamentTeamMemberRepository.SoftDeleteEntity(member, this.UserContextReader);
 
-            await InvalidateCache(team.TournamentId!.Value);
+                await this.AppUnitOfWork.TournamentTeamRepository.SoftDeleteEntity(team, this.UserContextReader);
+                await this.SaveAsync();
+            });
+
+            await InvalidateCache(tournamentId);
         }
 
         public async Task<TeamDto> JoinTeam(Guid teamId, string? joinCode = null)
@@ -201,36 +208,7 @@ namespace GameHubz.Logic.Services
             };
         }
 
-        public async Task KickMember(Guid teamId, Guid userId)
-        {
-            var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
-
-            var team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
-            if (team == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
-
-            if (team.CaptainUserId != user.UserId)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyCaptainKick"]);
-
-            if (userId == user.UserId)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.CaptainCannotKickSelf"]);
-
-            var member = team.Members.FirstOrDefault(m => m.UserId == userId);
-            if (member == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserNotTeamMember"]);
-
-            await this.EnsureLineupSurvivesRemoval(team, member);
-
-            await this.AppUnitOfWork.TournamentTeamMemberRepository.SoftDeleteEntity(member, this.UserContextReader);
-
-            await this.PromoteReserveIfLineupShort(team, member);
-
-            var joinRequest = await this.AppUnitOfWork.TeamJoinRequestRepository.GetApprovedByTeamAndUser(teamId, userId);
-            if (joinRequest != null)
-                await this.AppUnitOfWork.TeamJoinRequestRepository.HardDeleteEntity(joinRequest);
-
-            await this.SaveAsync();
-
-            await InvalidateCache(team.TournamentId!.Value);
-        }
+        public Task KickMember(Guid teamId, Guid userId) => RemoveMemberAsync(teamId, userId);
 
         public async Task<TeamDto> RequestJoin(Guid teamId, string? joinCode = null)
         {
@@ -498,41 +476,63 @@ namespace GameHubz.Logic.Services
             return await this.AppUnitOfWork.TournamentTeamRepository.GetTeamDtoByTournamentId(tournamentId, user.UserId);
         }
 
-        public async Task LeaveTeam(Guid teamId)
+        public Task LeaveTeam(Guid teamId) => RemoveMemberAsync(teamId, kickedUserId: null);
+
+        // Finishing the tournament credits the roster at that instant. Serialize the membership
+        // check and save with the final result, including when a reserve could replace a starter.
+        private async Task RemoveMemberAsync(Guid teamId, Guid? kickedUserId)
         {
-            var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
+            var caller = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
+            var snapshot = await this.AppUnitOfWork.TournamentTeamRepository.ShallowGetById(teamId);
+            if (snapshot?.TournamentId is not Guid tournamentId)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
 
-            var team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
-            if (team == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
-
-            var member = team.Members.FirstOrDefault(m => m.UserId == user.UserId);
-            if (member == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserNotTeamMember"]);
-
-            await this.EnsureLineupSurvivesRemoval(team, member, leavingSelf: true);
-
-            await this.AppUnitOfWork.TournamentTeamMemberRepository.SoftDeleteEntity(member, this.UserContextReader);
-
-            await this.PromoteReserveIfLineupShort(team, member);
-
-            var joinRequest = await this.AppUnitOfWork.TeamJoinRequestRepository.GetApprovedByTeamAndUser(teamId, user.UserId);
-            if (joinRequest != null)
-                await this.AppUnitOfWork.TeamJoinRequestRepository.HardDeleteEntity(joinRequest);
-
-            var remainingMembers = team.Members.Where(m => m.UserId != user.UserId).ToList();
-
-            if (remainingMembers.Count == 0)
+            await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(tournamentId);
+            try
             {
-                await this.AppUnitOfWork.TournamentTeamRepository.SoftDeleteEntity(team, this.UserContextReader);
+                var team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
+                if (team == null || team.TournamentId != tournamentId)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
+
+                if (kickedUserId.HasValue)
+                {
+                    if (team.CaptainUserId != caller.UserId)
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyCaptainKick"]);
+                    if (kickedUserId == caller.UserId)
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.CaptainCannotKickSelf"]);
+                }
+
+                var userId = kickedUserId ?? caller.UserId;
+                var member = team.Members.FirstOrDefault(m => m.UserId == userId)
+                    ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserNotTeamMember"]);
+                await this.EnsureLineupSurvivesRemoval(team, member, leavingSelf: !kickedUserId.HasValue);
+                await this.AppUnitOfWork.TournamentTeamMemberRepository.SoftDeleteEntity(member, this.UserContextReader);
+                await this.PromoteReserveIfLineupShort(team, member);
+
+                var joinRequest = await this.AppUnitOfWork.TeamJoinRequestRepository.GetApprovedByTeamAndUser(teamId, userId);
+                if (joinRequest != null)
+                    await this.AppUnitOfWork.TeamJoinRequestRepository.HardDeleteEntity(joinRequest);
+
+                if (!kickedUserId.HasValue)
+                {
+                    var remaining = team.Members.Where(m => m.UserId != userId).ToList();
+                    if (remaining.Count == 0)
+                        await this.AppUnitOfWork.TournamentTeamRepository.SoftDeleteEntity(team, this.UserContextReader);
+                    else if (team.CaptainUserId == userId)
+                    {
+                        team.CaptainUserId = remaining[0].UserId;
+                        await this.AppUnitOfWork.TournamentTeamRepository.UpdateEntity(team, this.UserContextReader);
+                    }
+                }
+
+                await this.SaveAsync();
             }
-            else if (team.CaptainUserId == user.UserId)
+            finally
             {
-                team.CaptainUserId = remainingMembers.First().UserId;
-                await this.AppUnitOfWork.TournamentTeamRepository.UpdateEntity(team, this.UserContextReader);
+                await this.AppUnitOfWork.TournamentRepository.ReleaseAdvancementLock(tournamentId);
             }
 
-            await this.SaveAsync();
-
-            await InvalidateCache(team.TournamentId!.Value);
+            await InvalidateCache(tournamentId);
         }
 
         /// <summary>
@@ -707,15 +707,17 @@ namespace GameHubz.Logic.Services
             TournamentTeamMemberEntity member,
             bool leavingSelf = false)
         {
-            // A reserve leaving never touches the lineup.
-            if (member.IsReserve) return;
-
             var tournament = team.Tournament
                 ?? await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(team.TournamentId!.Value);
 
+            // Even the bench is part of the historical roster used to credit participation and wins.
+            if (tournament.Status is TournamentStatus.Completed or TournamentStatus.Cancelled or TournamentStatus.Deleted)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentClosedLineup"]);
+
+            if (member.IsReserve && team.Members.Count > 1) return;
+
             bool lockedIn = team.TournamentParticipantId.HasValue
-                || tournament.Status == TournamentStatus.InProgress
-                || tournament.Status == TournamentStatus.Completed;
+                || tournament.Status == TournamentStatus.InProgress;
 
             if (!lockedIn) return;
 

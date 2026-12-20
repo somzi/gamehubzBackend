@@ -978,6 +978,15 @@ namespace GameHubz.Data.Repository
                 .ExecuteUpdateAsync(s => s.SetProperty(m => m.CheckInResolvedOn, resolvedOn));
         }
 
+        // Repeat the service's HasRecordedPlay guard in the UPDATE itself. The row may have
+        // acquired a result or entered a tiebreak since the caller read it.
+        private IQueryable<MatchEntity> SchedulableMatch(Guid matchId) =>
+            this.BaseDbSet().Where(m => m.Id == matchId
+                && m.Status != MatchStatus.Completed && m.Status != MatchStatus.NoShow
+                && m.Status != MatchStatus.TieBreakRequired
+                && m.HomeUserScore == null && m.AwayUserScore == null
+                && (m.GamesJson == null || m.GamesJson == "" || m.GamesJson == "[]"));
+
         /// <summary>
         /// Writes one side's offered hours and nothing else. The two players answer the picker
         /// independently, often at the same time, and the ready check stamps the same row near
@@ -986,10 +995,7 @@ namespace GameHubz.Data.Repository
         /// </summary>
         public async Task<bool> TrySaveAvailabilitySlots(Guid matchId, bool home, string slotsJson, DateTime setOn)
         {
-            var query = this.BaseDbSet()
-                .Where(m => m.Id == matchId
-                    && m.Status != MatchStatus.Completed
-                    && m.Status != MatchStatus.NoShow);
+            var query = SchedulableMatch(matchId);
 
             int affected = home
                 ? await query.ExecuteUpdateAsync(s => s
@@ -1012,8 +1018,8 @@ namespace GameHubz.Data.Repository
         /// </summary>
         public async Task<bool> TryScheduleFromAvailability(Guid matchId, DateTime scheduledStart, DateTime modifiedOn)
         {
-            int affected = await this.BaseDbSet()
-                .Where(m => m.Id == matchId && m.Status == MatchStatus.Pending)
+            int affected = await SchedulableMatch(matchId)
+                .Where(m => m.Status == MatchStatus.Pending)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(m => m.ScheduledStartTime, scheduledStart)
                     .SetProperty(m => m.ScheduledOutsideAppByUserId, (Guid?)null)
@@ -1028,10 +1034,7 @@ namespace GameHubz.Data.Repository
 
         public async Task<bool> TrySetScheduled(Guid matchId, DateTime scheduledStart, Guid modifiedByUserId)
         {
-            int affected = await this.BaseDbSet()
-                .Where(m => m.Id == matchId
-                    && m.Status != MatchStatus.Completed
-                    && m.Status != MatchStatus.NoShow)
+            int affected = await SchedulableMatch(matchId)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(m => m.ScheduledStartTime, scheduledStart)
                     .SetProperty(m => m.ScheduledOutsideAppByUserId, modifiedByUserId)
@@ -1045,8 +1048,8 @@ namespace GameHubz.Data.Repository
 
         public async Task<bool> TryClearSchedule(Guid matchId, DateTime modifiedOn, Guid modifiedByUserId)
         {
-            int affected = await this.BaseDbSet()
-                .Where(m => m.Id == matchId && m.Status == MatchStatus.Scheduled)
+            int affected = await SchedulableMatch(matchId)
+                .Where(m => m.Status == MatchStatus.Scheduled)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(m => m.ScheduledStartTime, (DateTime?)null)
                     .SetProperty(m => m.ScheduledOutsideAppByUserId, (Guid?)null)

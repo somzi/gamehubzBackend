@@ -60,11 +60,13 @@ namespace GameHubz.Logic.Interfaces
         Task ReleaseAdvancementLock(Guid tournamentId);
 
         /// <summary>
-        /// Serialises everything that adds a participant to the tournament (approving a sign-up,
-        /// accepting an invite), so two players can't both take the last place. Transaction-scoped:
+        /// Serialises participant additions, removals and the bracket generation claim. Transaction-scoped:
         /// call it inside ExecuteInTransactionAsync — the lock is released on commit or rollback.
         /// </summary>
         Task LockEntry(Guid tournamentId);
+
+        /// <summary>Check under LockEntry before removing the rows that identify players and teams.</summary>
+        Task<bool> CanRemoveEntrants(Guid tournamentId);
 
         /// <summary>
         /// Moves the tournament from <paramref name="expected"/> to <paramref name="newStatus"/> only if

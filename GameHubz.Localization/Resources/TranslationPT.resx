@@ -334,4 +334,6 @@
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>O pedido de ajuda ao administrador foi marcado como resolvido.</value></data>
   <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Finalize ou cancele todos os torneios ativos antes de excluir este hub.</value></data>
+  <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Esta partida já tem um resultado registrado ou proposto. Resolva-o antes de fazer alterações.</value></data>
+  <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Só é possível remover jogadores e equipes antes do início do torneio e enquanto as alterações forem permitidas.</value></data>
 </root>
