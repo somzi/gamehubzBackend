@@ -134,6 +134,51 @@ public sealed class ProfileMatchQueryTests
             EqualJson(await repo.GetLastMatchesByUserId(userId, 4, page), history.Skip(page * 4).Take(4).ToList());
     }
 
+    [TestCase("solo", "opponent", 16)]
+    [TestCase("team-only", "solo", 2)]
+    public async Task DeletedHub_OnlyRemovesActiveFixtures_PreservesScoresStatsFormAndHeadToHead(
+        string player, string rival, int count)
+    {
+        var id = users[player];
+        var opponent = users[rival];
+        var repo = new MatchRepository(context, new DateTimeProvider(), null!, null!, null!);
+        var tournaments = new TournamentRepository(context, new DateTimeProvider(), null!, null!, null!);
+        var cup = await context.Set<TournamentEntity>().Include(t => t.Hub).SingleAsync(t => t.Name == "Profile cup");
+        cup.Status = TournamentStatus.InProgress;
+        var liveHub = new HubEntity { Id = Guid.NewGuid(), Name = "Still here", UserId = id };
+        var liveCup = new TournamentEntity { Id = Guid.NewGuid(), Name = "Other", Hub = liveHub, Status = TournamentStatus.InProgress };
+        MatchEntity Scheduled(TournamentEntity tournament) => new()
+        {
+            Id = Guid.NewGuid(), Tournament = tournament, Status = MatchStatus.Scheduled,
+            HomeUserId = id, AwayUserId = opponent,
+            TeamMatch = new TeamMatchEntity { Id = Guid.NewGuid(), Tournament = tournament }
+        };
+        var live = Scheduled(liveCup);
+        context.AddRange(live, Scheduled(cup));
+        await context.SaveChangesAsync();
+
+        var stats = await repo.GetStatsByUserId(id);
+        var form = await repo.GetOutcomesByUserId(id);
+        var history = await repo.GetLastMatchesByUserId(id, 100, 0);
+        var h2h = await repo.GetHeadToHead(id, opponent);
+        Assert.That(history.Count, Is.EqualTo(count));
+        Assert.That(h2h.TotalMatches, Is.Positive);
+        Assert.That((await repo.GetByUser(id)).Count, Is.GreaterThan(1));
+        Assert.That(await tournaments.TryCancelForDeletedHub(cup.Id!.Value, cup.HubId!.Value, DateTime.UtcNow, default), Is.False);
+        cup.Hub!.IsDeleted = true;
+        await context.SaveChangesAsync();
+
+        Assert.That((await repo.GetByUser(id)).Select(m => m.Id), Is.EqualTo(new[] { live.Id }));
+        Assert.That((await repo.GetActiveForUserBadge(id)).Select(m => m.Id), Is.EqualTo(new[] { live.Id }));
+        Assert.That(await tournaments.TryCancelForDeletedHub(cup.Id.Value, cup.HubId.Value, DateTime.UtcNow, default), Is.True);
+        EqualJson(await repo.GetStatsByUserId(id), stats);
+        Assert.That(await repo.GetOutcomesByUserId(id), Is.EqualTo(form));
+        foreach (var row in history) row.HubName = string.Empty;
+        h2h.LastHubName = string.Empty;
+        EqualJson(await repo.GetLastMatchesByUserId(id, 100, 0), history);
+        EqualJson(await repo.GetHeadToHead(id, opponent), h2h);
+    }
+
     [Test]
     public async Task ParticipantIds_AreRefreshedAfterSoftDeleteOnTheSameRepository()
     {

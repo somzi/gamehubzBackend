@@ -366,6 +366,11 @@ namespace GameHubz.Logic.Test.Bracket
             ctx.SaveChanges();
         }
 
+        public HubService NewHubService() => new HubService(
+            new TestUnitOfWorkFactory(newContext(), localization), mapper,
+            new Mock<IValidator<HubEntity>>().Object, localization, searchService, UserContext, serviceFunctions,
+            NewTournamentService(), Cache, null!, null!, null!, null!);
+
         private static IUserContextReader BuildReader(Guid userId, string role,
             GameHubz.Common.Consts.UserRoleEnum? roleEnum = null)
         {

@@ -39,6 +39,7 @@ namespace GameHubz.Api.BackgroundTasks
         private readonly IDiscordDmService discordDmService;
         private readonly ILocalizationService localizationService;
         private readonly TournamentNotifier tournamentNotifier;
+        private readonly TournamentService tournamentService;
         private readonly BracketService bracketService;
         private readonly ICacheService cacheService;
         private readonly ShareLinksConfig shareLinksConfig;
@@ -54,6 +55,7 @@ namespace GameHubz.Api.BackgroundTasks
             IDiscordDmService discordDmService,
             ILocalizationService localizationService,
             TournamentNotifier tournamentNotifier,
+            TournamentService tournamentService,
             BracketService bracketService,
             ICacheService cacheService,
             IOptions<ShareLinksConfig> shareLinksOptions,
@@ -65,6 +67,7 @@ namespace GameHubz.Api.BackgroundTasks
             this.discordDmService = discordDmService;
             this.localizationService = localizationService;
             this.tournamentNotifier = tournamentNotifier;
+            this.tournamentService = tournamentService;
             this.bracketService = bracketService;
             this.cacheService = cacheService;
             this.shareLinksConfig = shareLinksOptions.Value;
@@ -90,7 +93,17 @@ namespace GameHubz.Api.BackgroundTasks
 
         public async Task RunAsync(CancellationToken ct)
         {
-            // First: tournaments whose opening time has arrived become open. Running it ahead of the
+            // Older clients could remove a hub while its tournaments were still running.
+            try
+            {
+                await tournamentService.CancelTournamentsForDeletedHubs(ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                logger.LogError(ex, "Failed to cancel tournaments belonging to deleted hubs.");
+            }
+
+            // Tournaments whose opening time has arrived become open. Running it ahead of the
             // closing-reminder sweep means a tournament with a very short registration window can be
             // opened and reminded in the same tick rather than a minute apart.
             try
@@ -154,7 +167,7 @@ namespace GameHubz.Api.BackgroundTasks
                 .Where(t => t.Status == TournamentStatus.Draft
                     && t.RegistrationOpensAt != null
                     && t.RegistrationOpensAt <= now
-                    && t.HubId != null)
+                    && t.Hub != null)
                 .ToListAsync(ct);
 
             foreach (var tournament in due)
@@ -167,7 +180,7 @@ namespace GameHubz.Api.BackgroundTasks
                     // instance sweeping the same tick updates 0 rows and skips the announcement, so
                     // nobody gets the push twice.
                     int claimed = await context.Set<TournamentEntity>()
-                        .Where(t => t.Id == tournament.Id && t.Status == TournamentStatus.Draft)
+                        .Where(t => t.Id == tournament.Id && t.Status == TournamentStatus.Draft && t.Hub != null)
                         .ExecuteUpdateAsync(s => s
                             .SetProperty(t => t.Status, TournamentStatus.RegistrationOpen)
                             .SetProperty(t => t.ModifiedOn, now), ct);
@@ -239,7 +252,7 @@ namespace GameHubz.Api.BackgroundTasks
                     && !t.IsPrivate
                     // Invite-only: nobody can register on their own, so there is nothing to nudge.
                     && !t.IsInviteOnly
-                    && t.HubId != null
+                    && t.Hub != null
                     && t.RegistrationDeadline != null
                     && t.RegistrationDeadline > now
                     && t.RegistrationDeadline <= windowEnd
@@ -536,7 +549,7 @@ namespace GameHubz.Api.BackgroundTasks
                     && m.ProposedByUserId == null
                     && (m.RoundOpenAt == null || m.RoundOpenAt <= now)
                     && (m.Status == MatchStatus.Pending || m.Status == MatchStatus.Scheduled || m.Status == MatchStatus.Live)
-                    && m.Tournament!.Status == TournamentStatus.InProgress
+                    && m.Tournament!.Status == TournamentStatus.InProgress && m.Tournament.Hub != null
                     && (m.HomeUserId != null || (m.HomeParticipant != null && m.HomeParticipant.UserId != null))
                     && (m.AwayUserId != null || (m.AwayParticipant != null && m.AwayParticipant.UserId != null)));
 
@@ -573,7 +586,7 @@ namespace GameHubz.Api.BackgroundTasks
                     && m.ProposedByUserId == null
                     && (m.HomeCheckedInOn == null || m.AwayCheckedInOn == null)
                     && m.Tournament!.RequireMatchCheckIn
-                    && m.Tournament!.Status == TournamentStatus.InProgress)
+                    && m.Tournament!.Status == TournamentStatus.InProgress && m.Tournament.Hub != null)
                 // Oldest kick-off first, so a backlog is ruled in the order it fell due.
                 .OrderBy(m => m.ScheduledStartTime)
                 .Take(maxMatchesPerSweep)
@@ -729,7 +742,7 @@ namespace GameHubz.Api.BackgroundTasks
                     // A round the organizer has scheduled for next week is not news yet; the round
                     // reminders own that conversation.
                     && (m.RoundOpenAt == null || m.RoundOpenAt <= now)
-                    && m.Tournament!.Status == TournamentStatus.InProgress
+                    && m.Tournament!.Status == TournamentStatus.InProgress && m.Tournament.Hub != null
                     // Fixtures that were drawn, not scheduled up front.
                     && m.TournamentStage!.Type != StageType.League
                     && m.TournamentStage!.Type != StageType.GroupStage

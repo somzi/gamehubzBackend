@@ -140,7 +140,7 @@ namespace GameHubz.Data.Repository
                     HomeParticipantUserId = m.HomeParticipant != null ? m.HomeParticipant.UserId : null,
                     AwayParticipantUserId = m.AwayParticipant != null ? m.AwayParticipant.UserId : null,
                     ProposedByUserId = m.ProposedByUserId,
-                    TournamentStatus = m.Tournament != null ? m.Tournament.Status : null,
+                    TournamentStatus = m.Tournament != null && m.Tournament.Hub != null ? m.Tournament.Status : null,
                 })
                 .FirstOrDefaultAsync();
         }
@@ -245,7 +245,9 @@ namespace GameHubz.Data.Repository
         private static System.Linq.Expressions.Expression<Func<MatchEntity, bool>> ActiveForUserPredicate(
             Guid userId, List<Guid> myParticipantIds, DateTime now)
             => x =>
-                x.Tournament!.Status == TournamentStatus.InProgress &&
+                // Only actionable matches need a live hub. Completed match queries below
+                // must keep results even after the hub is removed or the tournament cancelled.
+                x.Tournament!.Status == TournamentStatus.InProgress && x.Tournament.Hub != null &&
                 // TieBreakRequired is still an active match: the series was reported but finished
                 // level, so the match is reported but undecided and awaiting a tiebreak. Leaving
                 // it out would drop the match off "My Matches" (and the badge) exactly when the
@@ -401,7 +403,7 @@ namespace GameHubz.Data.Repository
                 result.Add(new MatchOverviewDto
                 {
                     Id = match.Id!.Value,
-                    HubName = match.Tournament!.Hub!.Name,
+                    HubName = match.Tournament!.Hub?.Name ?? string.Empty,
                     TournamentName = match.Tournament.Name,
                     TournamentId = match.TournamentId,
                     Status = match.Status,
@@ -447,7 +449,7 @@ namespace GameHubz.Data.Repository
                 .Select(x => new MatchUploadDto
                 {
                     Id = x.Id!.Value,
-                    HubName = x.Tournament!.Hub!.Name,
+                    HubName = x.Tournament!.Hub != null ? x.Tournament.Hub.Name : string.Empty,
                     TournamentName = x.Tournament!.Name
                 })
                 .FirstAsync();
@@ -485,7 +487,7 @@ namespace GameHubz.Data.Repository
                 .Take(pageSize)
                 .Select(m => new MatchListItemDto
                 {
-                    HubName = m.Tournament!.Hub!.Name,
+                    HubName = m.Tournament!.Hub != null ? m.Tournament.Hub.Name : string.Empty,
                     TournamentName = m.Tournament!.Name,
                     ScheduledTime = m.ScheduledStartTime,
                     OpponentName = (m.HomeUserId != null && m.AwayUserId != null ? m.HomeUserId == userId : m.HomeParticipant!.UserId == userId)
@@ -617,7 +619,7 @@ namespace GameHubz.Data.Repository
                     m.ScheduledStartTime,
                     m.ModifiedOn,
                     TournamentName = m.Tournament!.Name,
-                    HubName = m.Tournament!.Hub!.Name,
+                    HubName = m.Tournament!.Hub != null ? m.Tournament.Hub.Name : string.Empty,
                 })
                 .ToListAsync();
 

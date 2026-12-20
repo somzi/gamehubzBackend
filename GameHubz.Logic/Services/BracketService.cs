@@ -2702,6 +2702,16 @@ namespace GameHubz.Logic.Services
                 },
                 request.Games ?? new List<SeriesGame>());
 
+        // Check before a cascade can reopen downstream matches or undo standings.
+        private async Task<TournamentApprovalContext> GetWritableResultContext(Guid tournamentId)
+        {
+            var settings = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(tournamentId)
+                ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNotFound"]);
+            if (!settings.CanModifyResults)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNoLongerRunning"]);
+            return settings;
+        }
+
         private async Task UpdateMatchResultCore(MatchResultDto request, List<SeriesGame>? submittedGames)
         {
             var match = await this.AppUnitOfWork.MatchRepository.GetWithStage(request.MatchId);
@@ -2734,8 +2744,7 @@ namespace GameHubz.Logic.Services
 
             var currentUser = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
-            var approvalCtx = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(match.TournamentId)
-                ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNotFound"]);
+            var approvalCtx = await GetWritableResultContext(match.TournamentId);
             bool isPrivileged = await this.tournamentAuth.CanManageTournamentAsync(match.TournamentId, currentUser);
 
             // Ready check only owns the match once its window has opened. Before that, a result is
@@ -3143,9 +3152,7 @@ namespace GameHubz.Logic.Services
         /// </summary>
         private async Task EnsureTournamentStillRunningAsync(Guid tournamentId)
         {
-            var tournament = await this.AppUnitOfWork.TournamentRepository.ShallowGetById(tournamentId);
-            if (tournament == null || tournament.Status is TournamentStatus.Cancelled or TournamentStatus.Deleted)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNoLongerRunning"]);
+            await GetWritableResultContext(tournamentId);
         }
 
         // A real result landing on a NoShow (double-walkover) team game: if the closed game already
@@ -3213,8 +3220,7 @@ namespace GameHubz.Logic.Services
             }
 
             var currentUser = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
-            var approvalCtx = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(match.TournamentId)
-                ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNotFound"]);
+            var approvalCtx = await GetWritableResultContext(match.TournamentId);
             bool isPrivileged = await this.tournamentAuth.CanManageTournamentAsync(match.TournamentId, currentUser);
 
             // Trust boundary matches UpdateMatchResult: the controller [Authorize] plus the
@@ -3661,8 +3667,7 @@ namespace GameHubz.Logic.Services
             if (match.NextMatchLoserBracketId.HasValue)
                 loserBracketMatch = match.NextMatchLoserBracket ?? await this.AppUnitOfWork.MatchRepository.GetByIdOrThrowIfNull(match.NextMatchLoserBracketId.Value);
 
-            var approvalCtx = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(match.TournamentId)
-                ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNotFound"]);
+            var approvalCtx = await GetWritableResultContext(match.TournamentId);
 
             var series = ResolveProposedSeries(match, approvalCtx, this.LocalizationService);
             int homeScore = series.HomeScore;
@@ -3925,7 +3930,7 @@ namespace GameHubz.Logic.Services
                 return false;
 
             var approvalCtx = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(match.TournamentId);
-            if (approvalCtx == null) return false;
+            if (approvalCtx?.CanModifyResults != true) return false;
 
             // Re-read the stamps off the row we just loaded rather than trusting the verdict we
             // were handed: the sweep listed this match a moment ago, and a player who checked in
@@ -5071,7 +5076,7 @@ namespace GameHubz.Logic.Services
             // Only admin / hub owner can revert (the structure endpoint's CanRevert is the
             // authoritative source for the UI; this is the matching guard for direct callers).
             var approvalCtx = await this.AppUnitOfWork.TournamentRepository.GetApprovalContext(match.TournamentId);
-            if (approvalCtx?.RequireResultApproval == true)
+            if (approvalCtx?.CanModifyResults != true || approvalCtx.RequireResultApproval)
                 return false;
 
             if (match.TeamMatchId.HasValue)
@@ -7915,7 +7920,8 @@ namespace GameHubz.Logic.Services
 
             foreach (var match in allMatches)
             {
-                if (match.Status != MatchStatus.Completed)
+                if (match.Status != MatchStatus.Completed || structure.HubOwnerId == Guid.Empty
+                    || structure.Status is TournamentStatus.Cancelled or TournamentStatus.Deleted)
                 {
                     match.CanRevert = false;
                     continue;

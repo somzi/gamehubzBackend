@@ -333,4 +333,5 @@
     <value>Tu rival ya informó un resultado. Apruébalo o recházalo primero.</value>
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>La solicitud de ayuda al administrador se ha marcado como resuelta.</value></data>
+  <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Finaliza o cancela todos los torneos activos antes de eliminar este hub.</value></data>
 </root>

@@ -333,4 +333,5 @@
     <value>Your opponent has already reported a result. Approve or reject it first.</value>
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>Marked the admin help request as resolved.</value></data>
+  <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Finish or cancel all active tournaments before deleting this hub.</value></data>
 </root>

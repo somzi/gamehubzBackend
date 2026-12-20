@@ -333,4 +333,5 @@
     <value>Protivnik je već prijavio rezultat. Prvo ga odobri ili odbij.</value>
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>Zahtev za pomoć admina je označen kao rešen.</value></data>
+  <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Pre brisanja huba završite ili otkažite sve aktivne turnire.</value></data>
 </root>

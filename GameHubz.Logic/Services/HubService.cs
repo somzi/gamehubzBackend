@@ -336,14 +336,16 @@ namespace GameHubz.Logic.Services
             if (hub.UserId != caller.UserId)
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyOwnerDeleteHub"]);
 
+            if (await this.AppUnitOfWork.TournamentRepository.HasActiveTournaments(entityId))
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.HubHasActiveTournaments"]);
+
             var activities = await this.AppUnitOfWork.HubActivityRepository.GetByHubId(entityId);
 
+            // The base service saves the activities and hub deletion together.
             foreach (var act in activities)
             {
                 await this.AppUnitOfWork.HubActivityRepository.HardDeleteEntity(act);
             }
-
-            await this.SaveAsync();
         }
 
         public async Task<IEnumerable<HubDto>> GetJoinedByUser(Guid userId, int pageNumber, string? search = null)

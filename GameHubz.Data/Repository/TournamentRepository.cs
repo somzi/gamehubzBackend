@@ -21,6 +21,34 @@ namespace GameHubz.Data.Repository
         {
         }
 
+        private IQueryable<TournamentEntity> ActiveTournaments() =>
+            this.BaseDbSet().Where(t => t.Status == TournamentStatus.RegistrationOpen
+                || t.Status == TournamentStatus.RegistrationClosed || t.Status == TournamentStatus.InProgress);
+
+        public Task<bool> HasActiveTournaments(Guid hubId) =>
+            ActiveTournaments().AnyAsync(t => t.HubId == hubId);
+
+        // IgnoreQueryFilters also removes the tournament filter. Restore it explicitly and
+        // require an actual soft-deleted hub, never infer deletion from a missing foreign key.
+        private IQueryable<TournamentEntity> ActiveForDeletedHubs() =>
+            ActiveTournaments().IgnoreQueryFilters()
+                .Where(t => !t.IsDeleted && t.Hub != null && t.Hub.IsDeleted);
+
+        public Task<Dictionary<Guid, Guid>> GetActiveTournamentsForDeletedHubs(int limit, CancellationToken ct) =>
+            ActiveForDeletedHubs().OrderBy(t => t.Id).Take(limit)
+                .Select(t => new { t.Id, t.HubId }).ToDictionaryAsync(t => t.Id!.Value, t => t.HubId!.Value, ct);
+
+        public async Task<bool> TryCancelForDeletedHub(Guid tournamentId, Guid hubId, DateTime now, CancellationToken ct)
+        {
+            // Recheck the hub and status at write time. Keep participants, results and standings intact.
+            int changed = await ActiveForDeletedHubs().Where(t => t.Id == tournamentId && t.HubId == hubId)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.Status, TournamentStatus.Cancelled)
+                    .SetProperty(t => t.EndedOn, t => t.EndedOn ?? now)
+                    .SetProperty(t => t.ModifiedOn, now)
+                    .SetProperty(t => t.ModifiedBy, (Guid?)null), ct);
+            return changed == 1;
+        }
+
         public async Task<TournamentEntity?> GetWithParticipents(Guid id)
         {
             return await this.BaseDbSet()
@@ -36,6 +64,7 @@ namespace GameHubz.Data.Repository
             // and this claim must not be brought back to life as a running tournament.
             int affected = await this.BaseDbSet()
                 .Where(t => t.Id == tournamentId
+                    && t.Hub != null
                     && t.Status != TournamentStatus.InProgress
                     && t.Status != TournamentStatus.Completed
                     && t.Status != TournamentStatus.Cancelled
@@ -99,6 +128,8 @@ namespace GameHubz.Data.Repository
         public async Task<bool> TryChangeStatus(Guid tournamentId, TournamentStatus expected, TournamentStatus newStatus, bool markEnded, DateTime now, Guid? modifiedBy)
         {
             var query = this.BaseDbSet().Where(t => t.Id == tournamentId && t.Status == expected);
+            if (newStatus == TournamentStatus.RegistrationOpen)
+                query = query.Where(t => t.Hub != null);
 
             int affected = markEnded
                 ? await query.ExecuteUpdateAsync(s => s
@@ -407,14 +438,10 @@ namespace GameHubz.Data.Repository
             // A user with no country sees only region/global tournaments. Codes are canonical ISO codes.
             IQueryable<TournamentEntity> query = this.BaseDbSet().AsNoTracking();
 
-            // The hub/region/exclusive rules decide what a user may DISCOVER, so they scope only
-            // AvailableToJoin. The other three tabs list tournaments the user is IN or played — the
-            // tab's own participation + status check below is all that scopes them — and a player
-            // must never lose one: joining doesn't require following the hub (a share link opens the
-            // details screen and Join works from there), unfollowing or a ban leaves the participant
-            // in place, a later country/region change or a lost exclusive role doesn't remove them,
-            // and neither does the hub being soft-deleted (the row then carries no hub name/avatar).
-            // Only AvailableToJoin is filtered here, so its query keeps exactly the SQL it had.
+            // Discovery rules don't affect participation. Only history survives hub removal.
+            if (filter != TournamentUserStatus.Completed)
+                query = query.Where(x => x.Hub != null);
+
             if (filter == TournamentUserStatus.AvailableToJoin)
             {
                 if (string.IsNullOrEmpty(userCountry))
@@ -470,8 +497,14 @@ namespace GameHubz.Data.Repository
                     break;
 
                 case TournamentUserStatus.Completed:
+                    // A bye alone isn't a played match. Team games can carry the players directly.
+                    var played = this.ContextBase.Set<MatchEntity>().Where(m => m.Status == MatchStatus.Completed &&
+                        ((m.HomeParticipantId != null && m.AwayParticipantId != null) ||
+                         (m.HomeUserId != null && m.AwayUserId != null)));
                     query = query.Where(x =>
-                        x.Status == TournamentStatus.Completed &&
+                        (x.Status == TournamentStatus.Completed ||
+                         (x.Status == TournamentStatus.Cancelled && x.Hub == null &&
+                          played.Any(m => m.TournamentId == x.Id))) &&
                         x.TournamentParticipants!.Any(tp =>
                             tp.UserId == userId ||
                             (tp.Team != null && tp.Team.Members.Any(tm => tm.UserId == userId)))
@@ -574,6 +607,8 @@ namespace GameHubz.Data.Repository
                     // A soft-deleted hub is filtered out of the join, and reading its NULL into a
                     // Guid would throw — every match action on that tournament would 500.
                     HubOwnerUserId = t.Hub != null ? t.Hub.UserId : Guid.Empty,
+                      CanModifyResults = t.Hub != null && t.Status != TournamentStatus.Cancelled
+                          && t.Status != TournamentStatus.Deleted,
                     RequireResultApproval = t.RequireResultApproval,
                     RequireMatchCheckIn = t.RequireMatchCheckIn,
                     CheckInGraceMinutes = t.CheckInGraceMinutes,

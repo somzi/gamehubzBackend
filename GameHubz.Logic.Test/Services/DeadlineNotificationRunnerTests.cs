@@ -10,6 +10,7 @@ using GameHubz.DataModels.Config;
 using GameHubz.DataModels.Domain;
 using GameHubz.DataModels.Enums;
 using GameHubz.Logic.Interfaces;
+using GameHubz.Logic.Services;
 using GameHubz.Logic.Test.Bracket;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -43,6 +44,8 @@ namespace GameHubz.Logic.Test.Services
         {
             connection = new SqliteConnection("DataSource=:memory:;Foreign Keys=False");
             await connection.OpenAsync();
+            connection.CreateFunction("pg_advisory_lock", (long key) => 1L);
+            connection.CreateFunction("pg_advisory_unlock", (long key) => 1L);
             interceptor = new BeforeUsersReadInterceptor();
             context = new TestApplicationContext(new DbContextOptionsBuilder<TestApplicationContext>()
                 .UseSqlite(connection).AddInterceptors(interceptor).Options);
@@ -53,6 +56,7 @@ namespace GameHubz.Logic.Test.Services
             var tournament = new TournamentEntity
             {
                 Id = Guid.NewGuid(), Name = "Reminder test", Status = TournamentStatus.InProgress,
+                Hub = new HubEntity { Id = Guid.NewGuid(), Name = "Hub", User = home },
                 Format = TournamentFormat.GroupStageWithKnockout, RoundDurationMinutes = 60,
             };
             var stage = new TournamentStageEntity
@@ -84,9 +88,12 @@ namespace GameHubz.Logic.Test.Services
             var localization = new Mock<ILocalizationService>();
             localization.Setup(l => l[It.IsAny<string>(), It.IsAny<string>()]).Returns("Reminder");
             logger = new Mock<ILogger<DeadlineNotificationRunner>>();
+            var cache = new FakeCacheService();
+            var tournaments = new TournamentService(new TestUnitOfWorkFactory(context, localization.Object),
+                null!, localization.Object, null!, null!, null!, null!, null!, cache, null!, null!, null!, null!);
             runner = new DeadlineNotificationRunner(
                 context, notifications.Object, discord.Object, localization.Object,
-                tournamentNotifier: null!, bracketService: null!, cacheService: new FakeCacheService(),
+                tournamentNotifier: null!, tournamentService: tournaments, bracketService: null!, cacheService: cache,
                 Options.Create(new ShareLinksConfig()), new ConfigurationBuilder().Build(), logger.Object);
         }
 
@@ -95,6 +102,28 @@ namespace GameHubz.Logic.Test.Services
         {
             context.Dispose();
             connection.Dispose();
+        }
+
+        [Test]
+        public async Task DeletedHub_CancelsOnceBeforeReminders_AndNeverOpensScheduledDraft()
+        {
+            var hub = match.Tournament!.Hub!;
+            hub.IsDeleted = true;
+            var draft = new TournamentEntity { Id = Guid.NewGuid(), Hub = hub, Name = "Scheduled",
+                Status = TournamentStatus.Draft, RegistrationOpensAt = DateTime.UtcNow.AddHours(-1) };
+            context.Add(draft);
+            await context.SaveChangesAsync();
+            context.ChangeTracker.Clear();
+
+            await RunAsync();
+            var first = await context.Set<TournamentEntity>().AsNoTracking().SingleAsync(t => t.Id == match.TournamentId);
+            Assert.That(first.Status, Is.EqualTo(TournamentStatus.Cancelled));
+            Assert.That(first.EndedOn, Is.Not.Null);
+            await RunAsync();
+            Assert.That((await context.Set<TournamentEntity>().SingleAsync(t => t.Id == match.TournamentId)).ModifiedOn,
+                Is.EqualTo(first.ModifiedOn));
+            Assert.That((await context.Set<TournamentEntity>().SingleAsync(t => t.Id == draft.Id)).Status, Is.EqualTo(TournamentStatus.Draft));
+            AssertNoReminders();
         }
 
         [TestCase(MatchStatus.Pending)]

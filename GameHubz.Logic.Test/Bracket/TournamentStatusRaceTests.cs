@@ -120,7 +120,7 @@ public class TournamentStatusRaceTests
         await h.NewTournamentService().SaveEntity(new TournamentPost
         {
             Id = tid,
-            HubId = seeded.HubId,
+            HubId = null, // Older edit forms can omit the hub.
             Name = "Renamed cup",
             Status = TournamentStatus.RegistrationOpen,
             MaxPlayers = seeded.MaxPlayers ?? 8,
@@ -132,6 +132,7 @@ public class TournamentStatusRaceTests
         Assert.Multiple(() =>
         {
             Assert.That(after.Name, Is.EqualTo("Renamed cup"), "the edit itself must go through");
+            Assert.That(after.HubId, Is.EqualTo(seeded.HubId));
             Assert.That(after.Status, Is.EqualTo(TournamentStatus.InProgress), "an edit must never move the lifecycle");
         });
     }

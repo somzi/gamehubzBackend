@@ -23,7 +23,7 @@ namespace GameHubz.DataModels.Models
         /// <summary>Who filed the result now waiting to be confirmed; null when none is pending.</summary>
         public Guid? ProposedByUserId { get; set; }
 
-        /// <summary>The tournament's status right now; null when the tournament row is gone.</summary>
+        /// <summary>Current status for result writes. Null if the tournament or its hub is gone.</summary>
         public GameHubz.DataModels.Enums.TournamentStatus? TournamentStatus { get; set; }
     }
 }

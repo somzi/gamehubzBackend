@@ -333,4 +333,5 @@
     <value>Суперник уже надіслав результат. Спочатку схвали або відхили його.</value>
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>Запит допомоги адміністратора позначено як вирішений.</value></data>
+  <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Перед видаленням хабу завершіть або скасуйте всі активні турніри.</value></data>
 </root>

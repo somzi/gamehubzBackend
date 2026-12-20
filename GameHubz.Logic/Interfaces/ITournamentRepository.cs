@@ -6,6 +6,12 @@ namespace GameHubz.Logic.Interfaces
     {
         Task<TournamentEntity?> GetWithParticipents(Guid id);
 
+        Task<bool> HasActiveTournaments(Guid hubId);
+
+        Task<Dictionary<Guid, Guid>> GetActiveTournamentsForDeletedHubs(int limit, CancellationToken ct);
+
+        Task<bool> TryCancelForDeletedHub(Guid tournamentId, Guid hubId, DateTime now, CancellationToken ct);
+
         Task<List<TournamentOverview>> GetByHubPaged(Guid hubId, TournamentStatus status, int page, int pageSize, bool includeUnscheduledDrafts);
 
         Task<int> GetByHubCount(Guid hubId, TournamentStatus status, bool includeUnscheduledDrafts);

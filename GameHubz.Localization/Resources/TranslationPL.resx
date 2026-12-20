@@ -333,4 +333,5 @@
     <value>Przeciwnik zgłosił już wynik. Najpierw go zatwierdź lub odrzuć.</value>
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>Zgłoszenie do administratora oznaczono jako rozwiązane.</value></data>
+  <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Przed usunięciem huba zakończ lub anuluj wszystkie aktywne turnieje.</value></data>
 </root>

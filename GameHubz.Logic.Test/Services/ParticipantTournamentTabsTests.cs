@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using GameHubz.DataModels.Domain;
 using GameHubz.DataModels.Enums;
 using GameHubz.DataModels.Models;
+using GameHubz.Logic.Exceptions;
 using GameHubz.Logic.Test.Bracket;
 using GameHubz.Logic.Test.Factories;
 using Microsoft.EntityFrameworkCore;
@@ -13,10 +14,7 @@ using NUnit.Framework;
 namespace GameHubz.Logic.Test.Services
 {
     /// <summary>
-    /// The player's own tabs (Upcoming / Live / Completed) list every tournament they play or played
-    /// in — whatever the hub follow, region, exclusive role, privacy or the hub having been deleted —
-    /// while AvailableToJoin keeps its discovery rules. Plus: a tournament whose hub was soft-deleted
-    /// still opens (overview, structure, match details) and can still be played. Runs on SQLite.
+    /// Discovery rules do not affect participation. Removing a hub ends play but keeps history.
     /// </summary>
     [TestFixture]
     internal sealed class ParticipantTournamentTabsTests
@@ -55,6 +53,7 @@ namespace GameHubz.Logic.Test.Services
             Tournament(ctx, "doneGonePublic", deletedHub, TournamentStatus.Completed);
             Tournament(ctx, "doneGonePrivate", deletedHub, TournamentStatus.Completed, isPrivate: true);
             Tournament(ctx, "upcomingGonePublic", deletedHub, TournamentStatus.RegistrationClosed);
+            Tournament(ctx, "upcomingLive", liveHub, TournamentStatus.RegistrationClosed);
             Tournament(ctx, "cancelledGone", deletedHub, TournamentStatus.Cancelled);
             Tournament(ctx, "statusDeletedGone", deletedHub, TournamentStatus.Deleted);
             Tournament(ctx, "softDeletedTournament", deletedHub, TournamentStatus.Completed, isDeleted: true);
@@ -68,16 +67,12 @@ namespace GameHubz.Logic.Test.Services
         }
 
         [Test]
-        public async Task LiveTab_ListsEveryTournamentThePlayerIsIn_EvenWithTheHubDeleted()
+        public async Task LiveTab_HidesDeletedHubs_ButKeepsUnfollowedTournaments()
         {
             var page = await Tab(player, TournamentUserStatus.Live);
 
-            Assert.That(Keys(page), Is.EquivalentTo(new[] { "liveGonePublic", "liveGonePrivate", "liveUnfollowedExclusiveNa" }));
-            Assert.That(page.Count, Is.EqualTo(3), "count agrees with the page");
-
-            var gone = page.Tournaments.Single(t => t.Id == ids["liveGonePublic"]);
-            Assert.That(gone.HubName, Is.Null, "no hub to name");
-            Assert.That(gone.HubAvatarUrl, Is.Null, "no hub avatar either");
+            Assert.That(Keys(page), Is.EquivalentTo(new[] { "liveUnfollowedExclusiveNa" }));
+            Assert.That(page.Count, Is.EqualTo(1), "count agrees with the page");
             Assert.That(page.Tournaments.Single(t => t.Id == ids["liveUnfollowedExclusiveNa"]).HubName, Is.EqualTo("Live Hub"));
         }
 
@@ -94,7 +89,7 @@ namespace GameHubz.Logic.Test.Services
         public async Task UpcomingTab_ListsTheClosedRegistration_NeverCancelledOrDeleted()
         {
             var upcoming = await Tab(player, TournamentUserStatus.Upcoming);
-            Assert.That(Keys(upcoming), Is.EquivalentTo(new[] { "upcomingGonePublic" }));
+            Assert.That(Keys(upcoming), Is.EquivalentTo(new[] { "upcomingLive" }));
 
             var everyOwnTab = (await Tab(player, TournamentUserStatus.Live)).Tournaments
                 .Concat((await Tab(player, TournamentUserStatus.Completed)).Tournaments)
@@ -127,7 +122,7 @@ namespace GameHubz.Logic.Test.Services
         }
 
         [Test]
-        public async Task TournamentOfADeletedHub_StillOpensAndPlays_ForItsParticipant()
+        public async Task TournamentOfADeletedHub_KeepsDetailsButRejectsNewResults()
         {
             var tournamentId = await harness.SeedSoloTournamentAsync(TournamentFormat.SingleElimination, 4, requireResultApproval: true);
             await harness.NewService().GenerateSingleEliminationBracket(tournamentId);
@@ -146,7 +141,7 @@ namespace GameHubz.Logic.Test.Services
                 await ctx.SaveChangesAsync();
             }
 
-            Assert.That((await Tab(participant, TournamentUserStatus.Live)).Tournaments.Select(t => t.Id), Does.Contain(tournamentId));
+            Assert.That((await Tab(participant, TournamentUserStatus.Live)).Tournaments.Select(t => t.Id), Does.Not.Contain(tournamentId));
 
             var overview = await harness.NewTournamentService().GetOverviewV3(tournamentId);
             Assert.That(overview.HubName, Is.Null, "overview renders without the hub");
@@ -159,13 +154,90 @@ namespace GameHubz.Logic.Test.Services
             var approval = await uow.TournamentRepository.GetApprovalContext(tournamentId);
             Assert.That(approval!.HubOwnerUserId, Is.EqualTo(Guid.Empty), "no hub, no hub owner");
 
-            // Reporting reads the approval context — it used to throw on the missing hub.
+            // Even before the cleanup task runs, an old link cannot report another result.
             await harness.DenyManageFor(participant, tournamentId);
-            await harness.NewServiceAsUser(participant).UpdateMatchResult(new MatchResultDto
+            Assert.ThrowsAsync<BusinessRuleException>(() => harness.NewServiceAsUser(participant).UpdateMatchResult(new MatchResultDto
             {
                 MatchId = match.Id!.Value, TournamentId = tournamentId, HomeScore = 2, AwayScore = 0,
+            }));
+            Assert.That(harness.Match(match.Id!.Value).ProposedByUserId, Is.Null);
+        }
+
+        [TestCase(TournamentStatus.RegistrationOpen, true)]
+        [TestCase(TournamentStatus.RegistrationClosed, true)]
+        [TestCase(TournamentStatus.InProgress, true)]
+        [TestCase(TournamentStatus.Draft, false)]
+        [TestCase(TournamentStatus.Completed, false)]
+        [TestCase(TournamentStatus.Cancelled, false)]
+        public async Task DeleteHub_BlocksOnlyActiveTournaments(TournamentStatus status, bool blocked)
+        {
+            using var ctx = harness.ReadContext();
+            var hubId = Guid.NewGuid();
+            ctx.Add(new HubEntity { Id = hubId, Name = "Owner hub", UserId = BracketTestHarness.OwnerUserId });
+            Tournament(ctx, "target", hubId, status);
+            Tournament(ctx, "removed", hubId, TournamentStatus.InProgress, isDeleted: true);
+            await ctx.SaveChangesAsync();
+            var service = harness.NewHubService();
+            if (blocked)
+                Assert.ThrowsAsync<BusinessRuleException>(() => service.DeleteEntity(hubId));
+            else
+                await service.DeleteEntity(hubId);
+
+            Assert.That(await ctx.Set<HubEntity>().AnyAsync(h => h.Id == hubId), Is.EqualTo(blocked));
+            Assert.That(await ctx.Set<TournamentEntity>().AnyAsync(t => t.Id == ids["target"] && t.Status == status), Is.True);
+        }
+
+        [Test]
+        public async Task FinishedTournament_DeletingHub_PreservesFinalAndCannotRevertIt()
+        {
+            var id = await harness.SeedSoloTournamentAsync(TournamentFormat.SingleElimination, 2);
+            await harness.NewService().GenerateSingleEliminationBracket(id);
+            var final = harness.Matches(id).Single();
+            var userId = harness.ParticipantUserId(final.HomeParticipantId!.Value);
+            await harness.NewService().UpdateMatchResult(new MatchResultDto
+            {
+                MatchId = final.Id!.Value, TournamentId = id, HomeScore = 3, AwayScore = 1
             });
-            Assert.That(harness.Match(match.Id!.Value).ProposedByUserId, Is.EqualTo(participant));
+            var tournament = harness.Tournament(id);
+            Assert.That(tournament.Status, Is.EqualTo(TournamentStatus.Completed));
+            await harness.NewHubService().DeleteEntity(tournament.HubId!.Value);
+            await harness.NewTournamentService().CancelTournamentsForDeletedHubs(default);
+
+            Assert.ThrowsAsync<BusinessRuleException>(() => harness.NewService().RevertMatchResult(final.Id.Value, cascade: true));
+            Assert.That(harness.Tournament(id).Status, Is.EqualTo(TournamentStatus.Completed));
+            Assert.That(harness.Tournament(id).WinnerUserId, Is.EqualTo(userId));
+            Assert.That(harness.Match(final.Id.Value).Status, Is.EqualTo(MatchStatus.Completed));
+            using var ctx = harness.ReadContext();
+            var uow = new TestUnitOfWorkFactory(ctx, new LocalizationServiceFactory().CreateService()).CreateAppUnitOfWork();
+            Assert.That((await uow.MatchRepository.GetStatsByUserId(userId)).Wins, Is.EqualTo(1));
+            Assert.That(await uow.TournamentRepository.GetNumberOfTournamentsWonByUserId(userId), Is.EqualTo(1));
+            var row = (await uow.MatchRepository.GetLastMatchesByUserId(userId, 10, 0)).Single();
+            Assert.That((row.UserScore, row.OpponentScore), Is.EqualTo((3, 1)));
+        }
+
+        [Test]
+        public async Task Cleanup_CancelsOnlyActiveTournamentsOfDeletedHubs_AndKeepsPlayedTournamentInHistory()
+        {
+            using var ctx = harness.ReadContext();
+            var tid = ids["liveGonePublic"];
+            var home = await ctx.Set<TournamentParticipantEntity>().SingleAsync(p => p.TournamentId == tid);
+            var away = new TournamentParticipantEntity { Id = Guid.NewGuid(), TournamentId = tid, UserId = Guid.NewGuid() };
+            ctx.Add(new MatchEntity { Id = Guid.NewGuid(), TournamentId = tid, Status = MatchStatus.Completed,
+                HomeParticipant = home, AwayParticipant = away, HomeUserScore = 3, AwayUserScore = 2, WinnerParticipant = home });
+            await ctx.SaveChangesAsync();
+            await harness.NewTournamentService().CancelTournamentsForDeletedHubs(default);
+
+            var states = await ctx.Set<TournamentEntity>().AsNoTracking().ToDictionaryAsync(t => t.Name, t => t.Status);
+            foreach (var key in new[] { "liveGonePublic", "liveGonePrivate", "openGone", "upcomingGonePublic" })
+                Assert.That(states[key], Is.EqualTo(TournamentStatus.Cancelled));
+            Assert.That(states["doneGonePublic"], Is.EqualTo(TournamentStatus.Completed));
+            Assert.That(states["liveUnfollowedExclusiveNa"], Is.EqualTo(TournamentStatus.InProgress));
+            Assert.That(states["openLive"], Is.EqualTo(TournamentStatus.RegistrationOpen));
+            Assert.That(harness.Cache.RemovedKeys, Does.Contain($"tournament:{tid}"));
+            var history = await Tab(player, TournamentUserStatus.Completed);
+            Assert.That(Keys(history), Is.EquivalentTo(new[] { "doneGonePublic", "doneGonePrivate", "liveGonePublic" }));
+            Assert.That(history.Count, Is.EqualTo(3));
+            Assert.That(history.Tournaments.Single(t => t.Id == tid).Status, Is.EqualTo(TournamentStatus.Cancelled));
         }
 
         private Task<TournamentPagedResponse> Tab(Guid userId, TournamentUserStatus status) =>

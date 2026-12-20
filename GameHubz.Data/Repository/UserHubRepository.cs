@@ -71,7 +71,7 @@ namespace GameHubz.Data.Repository
         {
             return await this.BaseDbSet()
                 .Where(uh => uh.UserId == userId
-                    && uh.HubId != null
+                    && uh.Hub != null
                     && (uh.HubRole == HubRole.HubOwner || uh.HubRole == HubRole.HubAdmin))
                   .Select(uh => uh.HubId!.Value)
                   .Concat(this.ContextBase.Set<HubEntity>()

@@ -149,7 +149,9 @@ namespace GameHubz.Logic.Services
                 tournament = await this.AppUnitOfWork.TournamentRepository.GetWithPendingRegistration(id);
 
                 if (tournament.Status is TournamentStatus.InProgress or TournamentStatus.Completed
-                    or TournamentStatus.Cancelled or TournamentStatus.Deleted)
+                    or TournamentStatus.Cancelled or TournamentStatus.Deleted
+                    || !tournament.HubId.HasValue
+                    || await this.AppUnitOfWork.HubRepository.ShallowGetById(tournament.HubId.Value) == null)
                 {
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.RegistrationNotOpen"]);
                 }
@@ -510,6 +512,35 @@ namespace GameHubz.Logic.Services
             return result;
         }
 
+        public async Task CancelTournamentsForDeletedHubs(CancellationToken ct)
+        {
+            var repository = this.AppUnitOfWork.TournamentRepository;
+            var candidates = await repository.GetActiveTournamentsForDeletedHubs(100, ct);
+            foreach (var (id, hubId) in candidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                // Take the same locks, in the same order, as manual cancellation. A completed
+                // tournament that won the race is no longer eligible for this update.
+                await repository.AcquireAdvancementLock(id);
+                bool changed;
+                try
+                {
+                    changed = await this.AppUnitOfWork.ExecuteInTransactionAsync(async () =>
+                    {
+                        await repository.LockEntry(id);
+                        return await repository.TryCancelForDeletedHub(id, hubId, DateTime.UtcNow, ct);
+                    });
+                }
+                finally
+                {
+                    await repository.ReleaseAdvancementLock(id);
+                }
+
+                if (changed)
+                    await InvalidateTournamentCache(id, hubId);
+            }
+        }
+
         public async Task CancelTournament(Guid id)
         {
             var tournament = await ChangeTournamentStatus(
@@ -737,6 +768,8 @@ namespace GameHubz.Logic.Services
             var existing = await this.AppUnitOfWork.TournamentRepository.ShallowGetById(inputDto.Id.Value);
             if (existing == null) return;
 
+            // Editing a tournament must not detach it from its hub or move it to a deleted hub.
+            inputDto.HubId = existing.HubId;
             inputDto.IsTeamTournament = existing.IsTeamTournament;
 
             // The series format stays editable for the whole life of a tournament, unlike the
@@ -849,7 +882,8 @@ namespace GameHubz.Logic.Services
             var caller = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
             if (isNew)
             {
-                if (!entity.HubId.HasValue)
+                if (!entity.HubId.HasValue ||
+                    await this.AppUnitOfWork.HubRepository.ShallowGetById(entity.HubId.Value) == null)
                 {
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNeedsHub"]);
                 }
