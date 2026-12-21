@@ -491,13 +491,18 @@ namespace GameHubz.Data.Repository
                         (m.HomeUserId == userId || m.AwayUserId == userId))));
         }
 
+        // One stable order for history pages, form, streaks and the last meeting.
+        // Undated games stay in history. Editing a score must never move a game to the front.
+        private static IOrderedQueryable<MatchEntity> NewestFirst(IQueryable<MatchEntity> matches) =>
+            matches
+                .OrderBy(m => m.ScheduledStartTime == null)
+                .ThenByDescending(m => m.ScheduledStartTime)
+                .ThenByDescending(m => m.Id);
+
         public async Task<List<MatchListItemDto>> GetLastMatchesByUserId(Guid userId, int pageSize, int pageNumber)
         {
             var matches = await GetCompletedMatchesByUserId(userId);
-            return await matches
-                .OrderBy(m => m.ScheduledStartTime == null)
-                .ThenByDescending(m => m.ScheduledStartTime)
-                .ThenByDescending(m => m.Id)
+            return await NewestFirst(matches)
                 .Skip(pageNumber * pageSize)
                 .Take(pageSize)
                 .Select(m => new MatchListItemDto
@@ -543,8 +548,7 @@ namespace GameHubz.Data.Repository
         public async Task<List<PerformanceDto>> GetPerformanceByUserId(Guid userId)
         {
             var matches = await GetCompletedMatchesByUserId(userId);
-            return await matches
-                .OrderByDescending(m => m.ModifiedOn)
+            return await NewestFirst(matches)
                 .Take(10)
                 .Select(m => new PerformanceDto
                 {
@@ -560,8 +564,7 @@ namespace GameHubz.Data.Repository
         {
             // Keep the ten most recent outcomes in newest-first order.
             var matches = await GetCompletedMatchesByUserId(userId);
-            var recent = await matches
-                .OrderByDescending(m => m.ScheduledStartTime ?? m.ModifiedOn)
+            var recent = await NewestFirst(matches)
                 .Take(10)
                 .Select(m => new PerformanceV2Dto
                 {
@@ -584,8 +587,7 @@ namespace GameHubz.Data.Repository
         public async Task<List<string>> GetOutcomesByUserId(Guid userId)
         {
             var matches = await GetCompletedMatchesByUserId(userId);
-            return await matches
-                .OrderByDescending(m => m.ScheduledStartTime ?? m.ModifiedOn)
+            return await NewestFirst(matches)
                 .Select(m => m.WinnerParticipantId == null
                     ? "D"
                     : ((m.HomeUserId != null && m.AwayUserId != null ? m.HomeUserId == userId : m.HomeParticipant!.UserId == userId)
@@ -613,15 +615,15 @@ namespace GameHubz.Data.Repository
             var opponentIds = participants.Where(p => p.UserId == opponentId).Select(p => p.Id).ToList();
 
             // Same "players on the row first, then the spots" rule as GetCompletedMatchesByUserId.
-            var rows = await ProfileResults()
+            var meetings = ProfileResults()
                 .AsNoTracking()
                 .Where(m => ((m.TeamMatchId == null && (m.HomeUserId == null || m.AwayUserId == null) && m.HomeParticipantId != null && m.AwayParticipantId != null
                             && ((myIds.Contains(m.HomeParticipantId.Value) && opponentIds.Contains(m.AwayParticipantId.Value))
                                 || (opponentIds.Contains(m.HomeParticipantId.Value) && myIds.Contains(m.AwayParticipantId.Value))))
                         || (m.HomeUserId != null && m.AwayUserId != null
                             && ((m.HomeUserId == userId && m.AwayUserId == opponentId)
-                                || (m.HomeUserId == opponentId && m.AwayUserId == userId)))))
-                .OrderByDescending(m => m.ScheduledStartTime ?? m.ModifiedOn)
+                                || (m.HomeUserId == opponentId && m.AwayUserId == userId)))));
+            var rows = await NewestFirst(meetings)
                 .Select(m => new
                 {
                     m.WinnerParticipantId,

@@ -118,20 +118,86 @@ public sealed class ProfileMatchQueryTests
         };
         EqualJson(await repo.GetStatsByUserId(userId), expectedStats);
 
-        var outcomes = legacy.OrderByDescending(m => m.ScheduledStartTime ?? m.ModifiedOn)
-            .Select(m => Outcome(m, userId)).ToList();
+        var ordered = legacy.OrderBy(m => m.ScheduledStartTime == null)
+            .ThenByDescending(m => m.ScheduledStartTime).ThenByDescending(m => m.Id).ToList();
+        var outcomes = ordered.Select(m => Outcome(m, userId)).ToList();
         Assert.That(await repo.GetOutcomesByUserId(userId), Is.EqualTo(outcomes));
         Assert.That((await repo.GetPerformanceByUserIdV2(userId)).Select(p => p.Outcome),
             Is.EqualTo(outcomes.Take(10)));
         Assert.That((await repo.GetPerformanceByUserId(userId)).Select(p => p.IsWin),
-            Is.EqualTo(legacy.OrderByDescending(m => m.ModifiedOn).Take(10)
+            Is.EqualTo(ordered.Take(10)
                 .Select(m => Outcome(m, userId) == "W")));
 
-        var history = legacy.OrderBy(m => m.ScheduledStartTime == null)
-            .ThenByDescending(m => m.ScheduledStartTime).ThenByDescending(m => m.Id).Select(m => HistoryItem(m, userId)).ToList();
+        var history = ordered.Select(m => HistoryItem(m, userId)).ToList();
         // Check consecutive pages, the null scheduled date, and a page beyond the end.
         for (int page = 0; page <= (count + 3) / 4; page++)
             EqualJson(await repo.GetLastMatchesByUserId(userId, 4, page), history.Skip(page * 4).Take(4).ToList());
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task EqualAndMissingDates_KeepHistoryFormStreakAndLastMeetingInSync(bool allUndated)
+    {
+        var role = new UserRoleEntity { Id = Guid.NewGuid() };
+        UserEntity Player(string name) => new()
+        {
+            Id = Guid.NewGuid(), UserRole = role, Username = name, Email = Guid.NewGuid() + "@example.invalid"
+        };
+        var a = Player("ordering-a");
+        var b = Player("ordering-b");
+        var hub = new HubEntity { Id = Guid.NewGuid(), Name = "Ordering", User = a };
+        var cup = new TournamentEntity { Id = Guid.NewGuid(), Name = "Cup", Hub = hub };
+        var home = new TournamentParticipantEntity { Id = Guid.NewGuid(), Tournament = cup, User = a };
+        var away = new TournamentParticipantEntity { Id = Guid.NewGuid(), Tournament = cup, User = b };
+        var date = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        Guid Id(int n) => Guid.Parse($"00000000-0000-0000-0000-{n:D12}");
+        void Add(int n, int? day, int x, int y)
+        {
+            context.Add(new MatchEntity
+            {
+                Id = Id(n), Tournament = cup, Status = MatchStatus.Completed,
+                HomeParticipant = home, AwayParticipant = away, HomeUserScore = x, AwayUserScore = y,
+                WinnerParticipant = x == y ? null : x > y ? home : away,
+                ScheduledStartTime = allUndated || day == null ? null : date.AddDays(day.Value),
+                ModifiedOn = date.AddDays(20 - n),
+            });
+        }
+        Add(1, 1, 1, 0);
+        Add(2, 2, 2, 0);
+        Add(3, 2, 0, 3);
+        Add(4, 1, 4, 0);
+        Add(5, null, 5, 5);
+        Add(6, null, 6, 0);
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var factory = new TestUnitOfWorkFactory(context, null!);
+        var repo = factory.CreateAppUnitOfWork().MatchRepository;
+        var profile = new UserProfileService(null!, factory, null!, null!, new FakeCacheService(), null!);
+        var ids = (allUndated ? new[] { 6, 5, 4, 3, 2, 1 } : new[] { 3, 2, 4, 1, 6, 5 }).Select(Id).ToList();
+        foreach (var first in new[] { true, false })
+        {
+            var user = (first ? a : b).Id!.Value;
+            var rival = (first ? b : a).Id!.Value;
+            var expected = allUndated ? (first ? "WDWLWW" : "LDLWLL") : (first ? "LWWWWD" : "WLLLLD");
+            var history = new List<MatchListItemDto>();
+            for (var page = 0; page < 3; page++)
+                history.AddRange(await repo.GetLastMatchesByUserId(user, 2, page));
+            Assert.That(history.Select(m => m.MatchId), Is.EqualTo(ids));
+            Assert.That(string.Concat(await repo.GetOutcomesByUserId(user)), Is.EqualTo(expected));
+            Assert.That((await repo.GetPerformanceByUserId(user)).Select(p => p.IsWin),
+                Is.EqualTo(expected.Select(c => c == 'W')));
+            Assert.That(string.Concat((await repo.GetPerformanceByUserIdV2(user)).Select(p => p.Outcome)), Is.EqualTo(expected));
+            var stats = await profile.GetStatsV2(user);
+            Assert.That(stats.Stats!.TotalMatches, Is.EqualTo(6));
+            Assert.That(stats.Stats.LongestWinStreak, Is.EqualTo(first ? (allUndated ? 2 : 4) : 1));
+            Assert.That(string.Concat(stats.Performance.Select(p => p.Outcome)), Is.EqualTo(expected));
+            var pair = await profile.GetHeadToHead(user, rival);
+            Assert.That(pair.TotalMatches, Is.EqualTo(6));
+            Assert.That(pair.LastOutcome, Is.EqualTo(expected[0].ToString()));
+            Assert.That((pair.LastMyScore, pair.LastOpponentScore),
+                Is.EqualTo((history[0].UserScore, history[0].OpponentScore)));
+        }
     }
 
     [TestCase("solo", "opponent", 16)]
@@ -212,7 +278,8 @@ public sealed class ProfileMatchQueryTests
                 || (m.TeamMatchId != null && m.HomeUserId != null && m.AwayUserId != null &&
                     ((m.HomeUserId == userId && m.AwayUserId == opponentId)
                     || (m.HomeUserId == opponentId && m.AwayUserId == userId)))))
-            .OrderByDescending(m => m.ScheduledStartTime ?? m.ModifiedOn)
+            .OrderBy(m => m.ScheduledStartTime == null)
+            .ThenByDescending(m => m.ScheduledStartTime).ThenByDescending(m => m.Id)
             .Include(m => m.HomeParticipant)
             .Include(m => m.Tournament).ThenInclude(t => t!.Hub)
             .ToListAsync();
