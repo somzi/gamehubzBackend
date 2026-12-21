@@ -178,7 +178,8 @@ namespace GameHubz.Api
                     {
                         policy.AllowAnyOrigin()
                               .AllowAnyMethod()
-                              .AllowAnyHeader();
+                              .AllowAnyHeader()
+                              .WithExposedHeaders("X-Results-Version");
                     });
             });
 

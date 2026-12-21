@@ -50,9 +50,9 @@ namespace GameHubz.Api.Controllers
         [HttpGet("{id}/matches")]
         public async Task<List<MatchListItemDto>> GetMatches(Guid id, int pageNumber)
         {
-            var matches = await userProfileService.GetMatches(id, pageNumber);
-
-            return matches;
+            var page = await userProfileService.GetMatchesPage(id, pageNumber);
+            Response.Headers["X-Results-Version"] = page.Version;
+            return page.Items;
         }
 
         [HttpGet("{id}/tournaments")]

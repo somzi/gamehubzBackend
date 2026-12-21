@@ -2,7 +2,7 @@
 using GameHubz.DataModels.Domain;
 using GameHubz.DataModels.Enums;
 using GameHubz.DataModels.Models;
-using GameHubz.Logic.Services;
+using GameHubz.Common.Models;
 
 namespace GameHubz.Logic.Services
 {
@@ -27,9 +27,48 @@ namespace GameHubz.Logic.Services
         {
             var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
-            var teamMatch = await this.AppUnitOfWork.TeamMatchRepository.GetByIdWithSubMatches(teamMatchId);
-            if (teamMatch == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamMatchNotFound"]);
+            var fixture = await this.AppUnitOfWork.TeamMatchRepository.ShallowGetByIdOrThrowIfNull(teamMatchId);
+            var tournamentId = fixture.TournamentId;
+            var tournaments = this.AppUnitOfWork.TournamentRepository;
+            TeamMatchEntity teamMatch;
+            Guid? tieBreakMatchId;
+            await tournaments.AcquireAdvancementLock(tournamentId);
+            try
+            {
+                // Cancellation and result processing use this same lock. The last nomination
+                // saves the representatives, the new game and the status in one SaveChanges.
+                if ((await tournaments.GetApprovalContext(tournamentId))?.CanScheduleMatches != true)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNoLongerRunning"]);
+                teamMatch = await this.AppUnitOfWork.TeamMatchRepository.GetByIdWithSubMatches(teamMatchId)
+                    ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamMatchNotFound"]);
+                tieBreakMatchId = await SaveRepresentative(teamMatch, request, user);
+            }
+            finally
+            {
+                await tournaments.ReleaseAdvancementLock(tournamentId);
+            }
 
+            await cacheService.RemoveByPatternAsync($"bracket:{teamMatch.TournamentId}:*");
+            await cacheService.RemoveByPatternAsync($"bracket:v3:{teamMatch.TournamentId}:*");
+            await cacheService.RemoveAsync($"league_standings:{teamMatch.TournamentId}");
+            await cacheService.RemoveByPatternAsync($"pdf:bracket:{teamMatch.TournamentId}:*");
+
+            return new SubmitRepresentativeResponse
+            {
+                TeamMatchId = teamMatch.Id!.Value,
+                Status = teamMatch.Status.ToString(),
+                HomeRepresentative = teamMatch.HomeTeamRepresentativeUserId.HasValue
+                    ? await GetUserAsTeamMember(teamMatch.HomeTeamRepresentativeUserId.Value)
+                    : null,
+                AwayRepresentative = teamMatch.AwayTeamRepresentativeUserId.HasValue
+                    ? await GetUserAsTeamMember(teamMatch.AwayTeamRepresentativeUserId.Value)
+                    : null,
+                TieBreakMatchId = tieBreakMatchId
+            };
+        }
+
+        private async Task<Guid?> SaveRepresentative(TeamMatchEntity teamMatch, SubmitRepresentativeRequest request, TokenUserInfo user)
+        {
             if (teamMatch.Status != TeamMatchStatus.TieBreakRequired)
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.TieBreakNotRequired"]);
 
@@ -102,23 +141,7 @@ namespace GameHubz.Logic.Services
             }
 
             await this.SaveAsync();
-            await cacheService.RemoveByPatternAsync($"bracket:{teamMatch.TournamentId}:*");
-            await cacheService.RemoveByPatternAsync($"bracket:v3:{teamMatch.TournamentId}:*");
-            await cacheService.RemoveAsync($"league_standings:{teamMatch.TournamentId}");
-            await cacheService.RemoveByPatternAsync($"pdf:bracket:{teamMatch.TournamentId}:*");
-
-            return new SubmitRepresentativeResponse
-            {
-                TeamMatchId = teamMatch.Id!.Value,
-                Status = teamMatch.Status.ToString(),
-                HomeRepresentative = teamMatch.HomeTeamRepresentativeUserId.HasValue
-                    ? await GetUserAsTeamMember(teamMatch.HomeTeamRepresentativeUserId.Value)
-                    : null,
-                AwayRepresentative = teamMatch.AwayTeamRepresentativeUserId.HasValue
-                    ? await GetUserAsTeamMember(teamMatch.AwayTeamRepresentativeUserId.Value)
-                    : null,
-                TieBreakMatchId = tieBreakMatchId
-            };
+            return tieBreakMatchId;
         }
 
         public async Task<TieBreakStatusDto> GetTieBreakStatus(Guid teamMatchId)

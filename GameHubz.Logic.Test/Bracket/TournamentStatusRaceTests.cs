@@ -45,6 +45,7 @@ public class TournamentStatusRaceTests
         using var ctx = h.ReadContext();
         var factory = new TestUnitOfWorkFactory(ctx, new LocalizationServiceFactory().CreateService());
         var profile = new UserProfileService(null!, factory, null!, null!, h.Cache, null!);
+        var before = await profile.GetMatchesPage(home, 0);
         foreach (var id in new[] { home, away })
         {
             Assert.That((await profile.GetStatsV2(id)).Stats?.TotalMatches, Is.Zero);
@@ -53,6 +54,9 @@ public class TournamentStatusRaceTests
         }
         await h.NewService().UpdateMatchResult(new MatchResultDto
             { MatchId = played.Id!.Value, TournamentId = tid, HomeScore = 3, AwayScore = 1 });
+        var after = await profile.GetMatchesPage(home, 0);
+        Assert.That(after.Version, Is.Not.EqualTo(before.Version));
+        Assert.That((await profile.GetMatchesPage(home, 1)).Version, Is.EqualTo(after.Version));
         Assert.That((await profile.GetStatsV2(home)).Stats?.Wins, Is.EqualTo(1));
         Assert.That((await profile.GetStatsV2(away)).Stats?.Losses, Is.EqualTo(1));
         Assert.That((await profile.GetStats(home)).Stats?.Wins, Is.EqualTo(1));
@@ -249,6 +253,88 @@ public class TournamentStatusRaceTests
         Assert.That(async () => await h.NewService().CreateBracket(new CreateBracketRequest { TournamentId = tid }),
             Throws.InstanceOf<BusinessRuleException>());
         Assert.That(h.Tournament(tid).Status, Is.EqualTo(TournamentStatus.Deleted));
+    }
+
+    [Test]
+    public async Task SoloDoubleNoShow_IsOnlyABracketResult_AndLegacyScoresStillCount()
+    {
+        var h = new BracketTestHarness(useSqlite: true);
+        var tid = await h.SeedSoloTournamentAsync(TournamentFormat.SingleElimination, 4);
+        await h.NewService().GenerateSingleEliminationBracket(tid);
+        var semi = h.Matches(tid).First(m => m.RoundNumber == 1);
+        var id = semi.Id!.Value;
+        var home = h.ParticipantUserId(semi.HomeParticipantId!.Value);
+        var away = h.ParticipantUserId(semi.AwayParticipantId!.Value);
+        await h.NewService().ApplyDoubleWalkover(id);
+        Assert.That(h.Match(id).Status, Is.EqualTo(MatchStatus.Completed));
+
+        using var db = h.ReadContext();
+        var repo = new TestUnitOfWorkFactory(db, new LocalizationServiceFactory().CreateService())
+            .CreateAppUnitOfWork().MatchRepository;
+        foreach (var user in new[] { home, away })
+        {
+            Assert.That(await repo.GetLastMatchesByUserId(user, 10, 0), Is.Empty);
+            Assert.That((await repo.GetStatsByUserId(user)).TotalMatches, Is.Zero);
+            Assert.That(await repo.GetOutcomesByUserId(user), Is.Empty);
+            Assert.That((await repo.GetHeadToHead(user, user == home ? away : home)).TotalMatches, Is.Zero);
+        }
+
+        var legacy = db.Set<MatchEntity>().Single(m => m.Id == id);
+        legacy.HomeUserScore = legacy.AwayUserScore = 0;
+        await db.SaveChangesAsync();
+        foreach (var user in new[] { home, away })
+        {
+            var row = (await repo.GetLastMatchesByUserId(user, 10, 0)).Single();
+            Assert.That((row.MatchId, row.UserScore, row.OpponentScore), Is.EqualTo((id, 0, 0)));
+            Assert.That((await repo.GetStatsByUserId(user)).Draws, Is.EqualTo(1));
+            Assert.That(await repo.GetOutcomesByUserId(user), Is.EqualTo(new[] { "D" }));
+            Assert.That((await repo.GetHeadToHead(user, user == home ? away : home)).TotalMatches, Is.EqualTo(1));
+        }
+    }
+
+    [TestCase("cancel")]
+    [TestCase("hub")]
+    [TestCase("duplicate")]
+    public async Task TieBreakNomination_RechecksFixtureAfterWaiting(string scenario)
+    {
+        var (h, tid, fixture, home, away) = await TieBreakRepresentativeTests.SeedTiedFixtureAsync();
+        var original = h.Matches(tid).Select(m => m.Id).ToArray();
+        if (scenario != "hub")
+            await h.NewTeamMatchServiceAsUser(home.CaptainId).SubmitRepresentative(fixture,
+                new SubmitRepresentativeRequest { UserId = home.MemberId });
+
+        var gate = new ResultGate();
+        using var intercepted = Intercepted(h, gate);
+        var loc = new LocalizationServiceFactory().CreateService();
+        var factory = new TestUnitOfWorkFactory(intercepted, loc);
+        var auth = new TournamentAuthorizationService(factory, h.UserContext, loc, h.Cache, null!);
+        var service = new TeamMatchService(factory, h.UserContext, loc, h.Cache, auth);
+        var request = new SubmitRepresentativeRequest { UserId = away.MemberId };
+        var waiting = service.SubmitRepresentative(fixture, request);
+        try
+        {
+            await Task.WhenAny(gate.Entered.Task, waiting).WaitAsync(TimeSpan.FromSeconds(15));
+            if (waiting.IsCompleted) await waiting;
+            Assert.That(gate.Entered.Task.IsCompleted, Is.True);
+            if (scenario == "cancel")
+                await h.NewLifecycleTournamentService().CancelTournament(tid);
+            else if (scenario == "hub")
+            {
+                using var db = h.ReadContext();
+                db.Set<HubEntity>().Single().IsDeleted = true;
+                await db.SaveChangesAsync();
+            }
+            else
+                await h.NewTeamMatchServiceAsUser(away.CaptainId).SubmitRepresentative(fixture, request);
+        }
+        finally { gate.Resume.TrySetResult(); }
+
+        Assert.ThrowsAsync<BusinessRuleException>(async () => await waiting.WaitAsync(TimeSpan.FromSeconds(15)));
+        var saved = h.TeamMatches(tid).Single();
+        Assert.That(saved.AwayTeamRepresentativeUserId, Is.EqualTo(scenario == "duplicate" ? away.MemberId : (Guid?)null));
+        Assert.That(h.Matches(tid).Count, Is.EqualTo(scenario == "duplicate" ? 3 : 2));
+        Assert.That(h.Matches(tid).Where(m => m.Status == MatchStatus.Completed).Select(m => m.Id),
+            Is.EquivalentTo(original));
     }
 
     private static void SetStatus(BracketTestHarness h, Guid tournamentId, TournamentStatus status)

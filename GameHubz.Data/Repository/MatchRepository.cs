@@ -457,6 +457,19 @@ namespace GameHubz.Data.Repository
                 .FirstAsync();
         }
 
+        // A double no-show in solo elimination is a completed feeder for the bracket only.
+        // A legacy score (including 0-0), a winner or even one stored game is still a result.
+        private IQueryable<MatchEntity> ProfileResults() => this.BaseDbSet()
+            .Where(m => m.Status == MatchStatus.Completed &&
+                (m.TeamMatchId != null || m.WinnerParticipantId != null ||
+                 m.HomeUserScore != null || m.AwayUserScore != null ||
+                 m.HomeGoalsTotal != null || m.AwayGoalsTotal != null ||
+                 (!string.IsNullOrEmpty(m.GamesJson) && m.GamesJson != "[]") ||
+                 m.TournamentStage == null ||
+                 (m.TournamentStage.Type != StageType.SingleEliminationBracket &&
+                  m.TournamentStage.Type != StageType.DoubleEliminationWinnersBracket &&
+                  m.TournamentStage.Type != StageType.DoubleEliminationLosersBracket)));
+
         private async Task<IQueryable<MatchEntity>> GetCompletedMatchesByUserId(Guid userId)
         {
             // Resolve only live participant rows first, as in the badge query. Keeping the
@@ -470,9 +483,8 @@ namespace GameHubz.Data.Repository
             // then the played match stays with the player who played it — not the spot's new holder.
             // Every "am I home" below follows the same rule, so a player who later takes over the
             // opponent's spot can't turn their own old loss into a win.
-            return this.BaseDbSet()
-                .Where(m => m.Status == MatchStatus.Completed &&
-                    ((m.TeamMatchId == null && (m.HomeUserId == null || m.AwayUserId == null) && m.HomeParticipantId != null && m.AwayParticipantId != null &&
+            return ProfileResults()
+                .Where(m => ((m.TeamMatchId == null && (m.HomeUserId == null || m.AwayUserId == null) && m.HomeParticipantId != null && m.AwayParticipantId != null &&
                         (myParticipantIds.Contains(m.HomeParticipantId.Value)
                             || myParticipantIds.Contains(m.AwayParticipantId.Value)))
                     || (m.HomeUserId != null && m.AwayUserId != null &&
@@ -601,10 +613,9 @@ namespace GameHubz.Data.Repository
             var opponentIds = participants.Where(p => p.UserId == opponentId).Select(p => p.Id).ToList();
 
             // Same "players on the row first, then the spots" rule as GetCompletedMatchesByUserId.
-            var rows = await this.BaseDbSet()
+            var rows = await ProfileResults()
                 .AsNoTracking()
-                .Where(m => m.Status == MatchStatus.Completed
-                    && ((m.TeamMatchId == null && (m.HomeUserId == null || m.AwayUserId == null) && m.HomeParticipantId != null && m.AwayParticipantId != null
+                .Where(m => ((m.TeamMatchId == null && (m.HomeUserId == null || m.AwayUserId == null) && m.HomeParticipantId != null && m.AwayParticipantId != null
                             && ((myIds.Contains(m.HomeParticipantId.Value) && opponentIds.Contains(m.AwayParticipantId.Value))
                                 || (opponentIds.Contains(m.HomeParticipantId.Value) && myIds.Contains(m.AwayParticipantId.Value))))
                         || (m.HomeUserId != null && m.AwayUserId != null

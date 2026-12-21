@@ -136,11 +136,11 @@ namespace GameHubz.Logic.Test.Bracket
                 "an undecided fixture takes no representative");
         }
 
-        private sealed record Roster(Guid TeamId, Guid CaptainId, Guid MemberId);
+        internal sealed record Roster(Guid TeamId, Guid CaptainId, Guid MemberId);
 
         // Seeds a 2-team bracket with real rosters, plays the two sub-matches to a 1-1 split
         // (MatchWins default) and returns the TieBreakRequired fixture with both rosters.
-        private static async Task<(BracketTestHarness Harness, Guid TournamentId, Guid FixtureId, Roster Home, Roster Away)> SeedTiedFixtureAsync()
+        internal static async Task<(BracketTestHarness Harness, Guid TournamentId, Guid FixtureId, Roster Home, Roster Away)> SeedTiedFixtureAsync()
         {
             var harness = new BracketTestHarness(useSqlite: true);
             var tournamentId = await harness.SeedTeamTournamentAsync(TournamentFormat.SingleElimination, 2, TeamSize);

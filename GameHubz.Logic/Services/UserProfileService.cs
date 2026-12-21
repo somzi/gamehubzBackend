@@ -33,18 +33,22 @@ namespace GameHubz.Logic.Services
 
         private Task<string> ResultsVersion(Guid id) => GetResultsVersionAsync(cacheService, id);
 
-        public async Task<List<MatchListItemDto>> GetMatches(Guid id, int pageNumber)
+        public async Task<List<MatchListItemDto>> GetMatches(Guid id, int pageNumber) =>
+            (await GetMatchesPage(id, pageNumber)).Items;
+
+        public async Task<(List<MatchListItemDto> Items, string Version)> GetMatchesPage(Guid id, int pageNumber)
         {
             const int pageSize = 10;
-
-            string key = $"user_matches:{id}:p:{pageNumber}:{await ResultsVersion(id)}";
+            // Return the version used for this exact cache read, including an empty last page.
+            var version = await ResultsVersion(id);
+            string key = $"user_matches:{id}:p:{pageNumber}:{version}";
             var cached = await cacheService.GetAsync<List<MatchListItemDto>>(key);
-            if (cached != null) return cached;
+            if (cached != null) return (cached, version);
 
             var matches = await this.AppUnitOfWork.MatchRepository.GetLastMatchesByUserId(id, pageSize, pageNumber);
 
             await cacheService.SetAsync(key, matches, TimeSpan.FromSeconds(30));
-            return matches;
+            return (matches, version);
         }
 
         public async Task<PlayerMatchesDto> GetStats(Guid id)
