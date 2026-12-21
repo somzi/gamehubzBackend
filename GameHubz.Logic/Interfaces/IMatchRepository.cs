@@ -106,6 +106,9 @@
 
         Task<List<GroupMatchStatsRow>> GetCompletedSoloMatchStatsForGroup(Guid stageId, Guid? groupId, Guid? excludeMatchId);
 
+        // Tracked for field-level edits. Read only while holding this tournament's advancement lock.
+        Task<List<MatchEntity>> GetRoundForUpdate(Guid tournamentId, int roundNumber, Guid? stageId);
+
         Task<List<MatchEntity>> GetByTournamentAndRound(Guid tournamentId, int roundNumber);
 
         Task<List<MatchEntity>> GetByStageAndRound(Guid stageId, int roundNumber);

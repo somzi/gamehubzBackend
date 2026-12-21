@@ -134,6 +134,11 @@ namespace GameHubz.Data.Repository
                 .Select(m => new MatchSidesRow
                 {
                     Status = m.Status,
+                    BestOf = m.BestOf,
+                    TiebreakBestOf = m.TiebreakBestOf,
+                    RoundOpenAt = m.RoundOpenAt,
+                    RoundDeadline = m.RoundDeadline,
+                    RoundReminderStage = m.RoundReminderStage,
                     WinnerParticipantId = m.WinnerParticipantId,
                     HomeParticipantId = m.HomeParticipantId,
                     AwayParticipantId = m.AwayParticipantId,
@@ -186,6 +191,15 @@ namespace GameHubz.Data.Repository
                     WinnerParticipantId = m.WinnerParticipantId
                 })
                 .ToListAsync();
+        }
+
+        public Task<List<MatchEntity>> GetRoundForUpdate(Guid tournamentId, int roundNumber, Guid? stageId)
+        {
+            // Track original values so SaveChanges only writes fields changed by the round editor.
+            var query = this.BaseDbSet().AsTracking()
+                .Where(m => m.TournamentId == tournamentId && m.RoundNumber == roundNumber);
+            if (stageId.HasValue) query = query.Where(m => m.TournamentStageId == stageId.Value);
+            return query.ToListAsync();
         }
 
         public Task<List<MatchEntity>> GetByTournamentAndRound(Guid tournamentId, int roundNumber)

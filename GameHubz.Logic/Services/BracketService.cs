@@ -746,16 +746,9 @@ namespace GameHubz.Logic.Services
             => m.HomeParticipantId.HasValue != m.AwayParticipantId.HasValue
                && m.Status == MatchStatus.Completed
                && m.WinnerParticipantId == (m.HomeParticipantId ?? m.AwayParticipantId)
-               && !m.HasRecordedPlay && !HasPendingReport(m);
+               && !m.HasRecordedPlay && !m.HasPendingReport;
 
-        // A proposal waiting for approval leaves the match Pending or Scheduled.
-        private static bool HasPendingReport(MatchEntity m)
-            => m.ProposedByUserId.HasValue || m.ProposedHomeScore.HasValue || m.ProposedAwayScore.HasValue
-               || !string.IsNullOrEmpty(m.ProposedGamesJson);
-
-        private static bool IsOpenMatch(MatchEntity m)
-            => (m.Status == MatchStatus.Pending || m.Status == MatchStatus.Scheduled)
-               && !m.WinnerParticipantId.HasValue && !m.HasRecordedPlay && !HasPendingReport(m);
+        private static bool IsOpenMatch(MatchEntity m) => m.IsUnreportedFixture;
 
         private static bool IsTeamByeRecord(TeamMatchEntity tm)
             => tm.HomeTeamParticipantId.HasValue != tm.AwayTeamParticipantId.HasValue
@@ -3089,6 +3082,19 @@ namespace GameHubz.Logic.Services
             // waited for it would otherwise finish the cancelled tournament as Completed.
             if (current.TournamentStatus is null or TournamentStatus.Cancelled or TournamentStatus.Deleted)
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNoLongerRunning"]);
+
+            // The request was interpreted before acquiring the lock. Never commit those games
+            // (including a proposal) under a different series or tiebreak format.
+            if (current.BestOf != match.BestOf || current.TiebreakBestOf != match.TiebreakBestOf)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundFormatChanged"]);
+
+            // Result writes save the entire row. Carry forward a concurrent schedule edit and
+            // refuse a report if the organizer has in the meantime postponed the round.
+            if (current.RoundOpenAt != match.RoundOpenAt && current.RoundOpenAt > DateTime.UtcNow)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundNotOpen"]);
+            match.RoundOpenAt = current.RoundOpenAt;
+            match.RoundDeadline = current.RoundDeadline;
+            match.RoundReminderStage = current.RoundReminderStage;
 
             if (current.HomeParticipantId != match.HomeParticipantId || current.AwayParticipantId != match.AwayParticipantId)
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchParticipantsChanged"]);

@@ -405,35 +405,18 @@ namespace GameHubz.Logic.Services
             if (!await this.tournamentAuth.CanManageTournamentAsync(tournamentId))
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffRoundDeadlines"]);
 
-            // When a stage is given, scope the update to that bracket only — the Winners and Losers
-            // brackets are separate stages that share RoundNumber, so a tournament-wide update would
-            // leak the deadline across both. Null keeps the legacy tournament-wide behavior.
-            var roundMatches = stageId.HasValue
-                ? await this.AppUnitOfWork.MatchRepository.GetByStageAndRound(stageId.Value, roundNumber)
-                : await this.AppUnitOfWork.MatchRepository.GetByTournamentAndRound(tournamentId, roundNumber);
-            if (roundMatches.Count == 0)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundNotFound"]);
-
-            foreach (var match in roundMatches)
+            await EditRoundAsync(tournamentId, roundNumber, stageId, match =>
             {
-                // Clear beats set: null RoundOpenAt = round open immediately, null RoundDeadline =
-                // no deadline. A plain null value still means "keep existing" for old clients.
+                // Clear beats set. A plain null still means "keep existing" for old clients.
                 if (clearRoundStart) match.RoundOpenAt = null;
                 else if (roundStart != null) match.RoundOpenAt = roundStart;
 
-                if (clearDeadline) match.RoundDeadline = null;
-                else if (deadline != null) match.RoundDeadline = deadline;
-
-                // The deadline changed (or vanished) — re-arm the reminder waves so a future
-                // deadline gets fresh reminders instead of being seen as already-notified.
-                if (clearDeadline || deadline != null) match.RoundReminderStage = 0;
-
-                await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
-            }
-
-            await this.SaveAsync();
-            await InvalidateTournamentProjectionCaches(tournamentId);
-            await cacheService.RemoveAsync($"tournament:{tournamentId}");
+                if (clearDeadline || deadline != null)
+                {
+                    match.RoundDeadline = clearDeadline ? null : deadline;
+                    match.RoundReminderStage = 0;
+                }
+            });
         }
 
         /// <summary>
@@ -472,44 +455,12 @@ namespace GameHubz.Logic.Services
                     throw new BusinessRuleException(string.Format(this.LocalizationService["BusinessRule.TiebreakBestOfRange"], SeriesEvaluator.MaxBestOf));
             }
 
-            var roundMatches = stageId.HasValue
-                ? await this.AppUnitOfWork.MatchRepository.GetByStageAndRound(stageId.Value, roundNumber)
-                : await this.AppUnitOfWork.MatchRepository.GetByTournamentAndRound(tournamentId, roundNumber);
-            if (roundMatches.Count == 0)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundNotFound"]);
-
             var result = new SetRoundBestOfResult();
-
-            foreach (var match in roundMatches)
+            await EditRoundAsync(tournamentId, roundNumber, stageId, match =>
             {
-                if (!string.IsNullOrEmpty(match.GamesJson) || match.ProposedByUserId != null)
-                {
-                    result.SkippedLockedMatches++;
-                    continue;
-                }
-
-                if (clearBestOf)
-                {
-                    match.BestOf = null;
-                    match.TiebreakBestOf = null;
-                }
-                else
-                {
-                    match.BestOf = bestOf;
-                    match.TiebreakBestOf = tiebreakBestOf;
-                }
-
-                result.UpdatedMatches++;
-                await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
-            }
-
-            if (result.UpdatedMatches == 0)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundFormatLocked"]);
-
-            await this.SaveAsync();
-            await InvalidateTournamentProjectionCaches(tournamentId);
-            await cacheService.RemoveAsync($"tournament:{tournamentId}");
-
+                match.BestOf = clearBestOf ? null : bestOf;
+                match.TiebreakBestOf = clearBestOf ? null : tiebreakBestOf;
+            }, result);
             return result;
         }
 
@@ -1047,26 +998,46 @@ namespace GameHubz.Logic.Services
             await cacheService.RemoveByPatternAsync($"tournaments:hub:{hubId}:*");
         }
 
-        private async Task UpdateRoundSchedule(Guid tournamentId, int roundNumber, DateTime? opensAt = null, DateTime? deadline = null)
+        private async Task EditRoundAsync(Guid tournamentId, int roundNumber, Guid? stageId,
+            Action<MatchEntity> edit, SetRoundBestOfResult? format = null)
         {
-            if (roundNumber < 1)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundNumberPositive"]);
-
-            if (!await this.tournamentAuth.CanManageTournamentAsync(tournamentId))
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffRoundDeadlines"]);
-
-            var roundMatches = await this.AppUnitOfWork.MatchRepository.GetByTournamentAndRound(tournamentId, roundNumber);
-            if (roundMatches.Count == 0)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundNotFound"]);
-
-            foreach (var match in roundMatches)
+            var actor = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
+            var tournaments = this.AppUnitOfWork.TournamentRepository;
+            await tournaments.AcquireAdvancementLock(tournamentId);
+            try
             {
-                if (opensAt != null) match.RoundOpenAt = opensAt;
-                if (deadline != null) match.RoundDeadline = deadline;
-                await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
+                if ((await tournaments.GetApprovalContext(tournamentId))?.CanScheduleMatches != true)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNoLongerRunning"]);
+
+                var matches = await this.AppUnitOfWork.MatchRepository.GetRoundForUpdate(tournamentId, roundNumber, stageId);
+                if (matches.Count == 0)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundNotFound"]);
+
+                // Save only changed columns. Played matches without a scheduled time use ModifiedOn
+                // for their history order, so a deadline change must not move them to the top.
+                var now = DateTime.UtcNow;
+                foreach (var match in matches)
+                {
+                    if (format != null && !match.IsUnreportedFixture)
+                    {
+                        format.SkippedLockedMatches++;
+                        continue;
+                    }
+                    edit(match);
+                    if (format != null) format.UpdatedMatches++;
+                    match.ModifiedBy = actor.UserId;
+                    if (match.IsUnreportedFixture) match.ModifiedOn = now;
+                }
+                if (format?.UpdatedMatches == 0)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundFormatLocked"]);
+
+                await this.AppUnitOfWork.SaveChangesAsync(setTimestamps: false);
+            }
+            finally
+            {
+                await tournaments.ReleaseAdvancementLock(tournamentId);
             }
 
-            await this.SaveAsync();
             await InvalidateTournamentProjectionCaches(tournamentId);
             await cacheService.RemoveAsync($"tournament:{tournamentId}");
         }

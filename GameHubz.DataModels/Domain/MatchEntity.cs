@@ -109,6 +109,14 @@ namespace GameHubz.DataModels.Domain
             || HomeUserScore.HasValue || AwayUserScore.HasValue
             || (!string.IsNullOrEmpty(GamesJson) && GamesJson != "[]");
 
+        [NotMapped, System.Text.Json.Serialization.JsonIgnore]
+        public bool HasPendingReport => ProposedByUserId.HasValue || ProposedHomeScore.HasValue
+            || ProposedAwayScore.HasValue || !string.IsNullOrEmpty(ProposedGamesJson);
+
+        [NotMapped, System.Text.Json.Serialization.JsonIgnore]
+        public bool IsUnreportedFixture => (Status == MatchStatus.Pending || Status == MatchStatus.Scheduled)
+            && !WinnerParticipantId.HasValue && !HasRecordedPlay && !HasPendingReport;
+
         // The same list carried by a pending proposal in result-approval tournaments, so approving
         // replays the exact series the participant reported rather than just its headline score.
         public string? ProposedGamesJson { get; set; }

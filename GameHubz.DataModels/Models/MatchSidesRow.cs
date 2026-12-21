@@ -10,6 +10,13 @@ namespace GameHubz.DataModels.Models
     {
         public GameHubz.DataModels.Enums.MatchStatus Status { get; set; }
 
+        // A score or proposal may have waited behind a round edit.
+        public int? BestOf { get; set; }
+        public int? TiebreakBestOf { get; set; }
+        public DateTime? RoundOpenAt { get; set; }
+        public DateTime? RoundDeadline { get; set; }
+        public int RoundReminderStage { get; set; }
+
         public Guid? WinnerParticipantId { get; set; }
 
         public Guid? HomeParticipantId { get; set; }
