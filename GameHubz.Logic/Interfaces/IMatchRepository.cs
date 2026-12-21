@@ -37,6 +37,24 @@
             Guid proposedByUserId,
             DateTime resolvedOn);
 
+        /// <summary>
+        /// Stores a result proposal on a match that is still undecided, touching only the proposal
+        /// columns. False when the match was decided meanwhile or someone else's report is waiting.
+        /// </summary>
+        Task<bool> TrySaveProposal(
+            Guid matchId,
+            int homeScore,
+            int awayScore,
+            string? gamesJson,
+            Guid proposedByUserId,
+            DateTime modifiedOn);
+
+        /// <summary>
+        /// Clears the waiting proposal of the given player on a match that is still undecided.
+        /// False when the match was decided, or that proposal is gone.
+        /// </summary>
+        Task<bool> TryClearProposal(Guid matchId, Guid proposedByUserId, Guid modifiedBy, DateTime modifiedOn);
+
         /// <summary>Single-column, conditional write of one side's check-in stamp.</summary>
         Task<bool> TryStampCheckIn(Guid matchId, bool home, DateTime scheduledStart, DateTime checkedInOn);
 

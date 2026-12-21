@@ -549,91 +549,105 @@ namespace GameHubz.Logic.Services
         {
             var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
-            var team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
-            if (team == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
+            var snapshot = await this.AppUnitOfWork.TournamentTeamRepository.ShallowGetById(teamId);
+            if (snapshot?.TournamentId is not Guid tournamentId)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
 
-            if (team.CaptainUserId != user.UserId)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyCaptainLineup"]);
+            TournamentTeamEntity? team;
+            TournamentEntity tournament;
+            List<MatchEntity> toRepoint;
 
-            var tournament = team.Tournament
-                ?? await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(team.TournamentId!.Value);
-
-            if (!tournament.AllowReserves)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentHasNoReserves"]);
-
-            if (tournament.Status == TournamentStatus.Completed
-                || tournament.Status == TournamentStatus.Cancelled
-                || tournament.Status == TournamentStatus.Deleted)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentClosedLineup"]);
-
-            if (request.StarterUserId == request.ReserveUserId)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.PickDifferentReserve"]);
-
-            var starter = team.Members.FirstOrDefault(m => m.UserId == request.StarterUserId)
-                ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.PlayerNotOnTeam"]);
-            var reserve = team.Members.FirstOrDefault(m => m.UserId == request.ReserveUserId)
-                ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.ReserveNotOnTeam"]);
-
-            if (starter.IsReserve)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.OutgoingAlreadyOnBench"]);
-
-            if (!reserve.IsReserve)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.IncomingAlreadyInLineup"]);
-
-            // Every fixture the outgoing player is still due to play, across all rounds already on the
-            // schedule. Group stages create the whole season up front, so benching someone has to take
-            // them out of each remaining round, not just the next one.
-            var matches = await this.AppUnitOfWork.MatchRepository.GetAllByTournamentId(tournament.Id!.Value);
-            var tieBreakMatchIds = await this.GetTieBreakMatchIds(tournament.Id!.Value, matches);
-
-            var toRepoint = matches
-                .Where(m => m.TeamMatchId.HasValue
-                    // A tie-break decider is a separate, explicit nomination (SubmitRepresentative) and
-                    // may even be a reserve, so a lineup change must not silently reassign it — the
-                    // captain nominates again if their pick is no longer the one they want.
-                    && !tieBreakMatchIds.Contains(m.Id!.Value)
-                    && !IsDecided(m.Status)
-                    && (m.HomeUserId == request.StarterUserId || m.AwayUserId == request.StarterUserId))
-                .ToList();
-
-            // Guard against the same person appearing twice in one tie: it happens when the incoming
-            // reserve already played a game in that tie before being benched, and their old result
-            // keeps them in it. Refuse rather than produce a tie where one player has two games.
-            var affectedTeamMatchIds = toRepoint.Select(m => m.TeamMatchId!.Value).ToHashSet();
-            bool wouldDuplicate = matches.Any(m => m.TeamMatchId.HasValue
-                && affectedTeamMatchIds.Contains(m.TeamMatchId.Value)
-                && (m.HomeUserId == request.ReserveUserId || m.AwayUserId == request.ReserveUserId));
-
-            if (wouldDuplicate)
+            // Every result write takes this lock. Reading the games and re-pointing them under it keeps
+            // a result entered at the same moment from being written back as an unplayed fixture.
+            await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(tournamentId);
+            try
             {
-                throw new BusinessRuleException(string.Format(
-                    this.LocalizationService["BusinessRule.ReserveAlreadyHasGame"],
-                    reserve.User?.Username ?? this.LocalizationService["BusinessRule.ThatPlayerFallback"]));
-            }
+                team = await this.AppUnitOfWork.TournamentTeamRepository.GetByIdWithMembers(teamId);
+                if (team == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
 
-            starter.IsReserve = true;
-            reserve.IsReserve = false;
-            await this.AppUnitOfWork.TournamentTeamMemberRepository.UpdateEntity(starter, this.UserContextReader);
-            await this.AppUnitOfWork.TournamentTeamMemberRepository.UpdateEntity(reserve, this.UserContextReader);
+                if (team.CaptainUserId != user.UserId)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyCaptainLineup"]);
 
-            foreach (var match in toRepoint)
-            {
-                if (match.HomeUserId == request.StarterUserId) match.HomeUserId = request.ReserveUserId;
-                if (match.AwayUserId == request.StarterUserId) match.AwayUserId = request.ReserveUserId;
+                tournament = team.Tournament
+                    ?? await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(team.TournamentId!.Value);
 
-                // A pending result proposed by the player leaving the lineup is no longer theirs to
-                // make — clear it so the incoming player isn't credited with someone else's report.
-                if (match.ProposedByUserId == request.StarterUserId)
+                if (!tournament.AllowReserves)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentHasNoReserves"]);
+
+                if (tournament.Status == TournamentStatus.Completed
+                    || tournament.Status == TournamentStatus.Cancelled
+                    || tournament.Status == TournamentStatus.Deleted)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentClosedLineup"]);
+
+                if (request.StarterUserId == request.ReserveUserId)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.PickDifferentReserve"]);
+
+                var starter = team.Members.FirstOrDefault(m => m.UserId == request.StarterUserId)
+                    ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.PlayerNotOnTeam"]);
+                var reserve = team.Members.FirstOrDefault(m => m.UserId == request.ReserveUserId)
+                    ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.ReserveNotOnTeam"]);
+
+                if (starter.IsReserve)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.OutgoingAlreadyOnBench"]);
+
+                if (!reserve.IsReserve)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.IncomingAlreadyInLineup"]);
+
+                // Every fixture the outgoing player is still due to play, across all rounds already on the
+                // schedule. Group stages create the whole season up front, so benching someone has to take
+                // them out of each remaining round, not just the next one.
+                var matches = await this.AppUnitOfWork.MatchRepository.GetAllByTournamentId(tournament.Id!.Value);
+                var tieBreakMatchIds = await this.GetTieBreakMatchIds(tournament.Id!.Value, matches);
+
+                toRepoint = matches
+                    .Where(m => m.TeamMatchId.HasValue
+                        // A tie-break decider is a separate, explicit nomination (SubmitRepresentative) and
+                        // may even be a reserve, so a lineup change must not silently reassign it — the
+                        // captain nominates again if their pick is no longer the one they want.
+                        && !tieBreakMatchIds.Contains(m.Id!.Value)
+                        && !IsDecided(m.Status)
+                        && (m.HomeUserId == request.StarterUserId || m.AwayUserId == request.StarterUserId))
+                    .ToList();
+
+                // A result reported but not settled was played by the player leaving. After the swap it would
+                // be confirmed for the reserve, so it has to be settled first (same rule as a solo swap).
+                if (toRepoint.Any(m => m.HasPendingReport || m.HasRecordedPlay))
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.SwapResultPending"]);
+
+                // Guard against the same person appearing twice in one tie: it happens when the incoming
+                // reserve already played a game in that tie before being benched, and their old result
+                // keeps them in it. Refuse rather than produce a tie where one player has two games.
+                var affectedTeamMatchIds = toRepoint.Select(m => m.TeamMatchId!.Value).ToHashSet();
+                bool wouldDuplicate = matches.Any(m => m.TeamMatchId.HasValue
+                    && affectedTeamMatchIds.Contains(m.TeamMatchId.Value)
+                    && (m.HomeUserId == request.ReserveUserId || m.AwayUserId == request.ReserveUserId));
+
+                if (wouldDuplicate)
                 {
-                    match.ProposedByUserId = null;
-                    match.ProposedHomeScore = null;
-                    match.ProposedAwayScore = null;
+                    throw new BusinessRuleException(string.Format(
+                        this.LocalizationService["BusinessRule.ReserveAlreadyHasGame"],
+                        reserve.User?.Username ?? this.LocalizationService["BusinessRule.ThatPlayerFallback"]));
                 }
 
-                await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
-            }
+                starter.IsReserve = true;
+                reserve.IsReserve = false;
+                await this.AppUnitOfWork.TournamentTeamMemberRepository.UpdateEntity(starter, this.UserContextReader);
+                await this.AppUnitOfWork.TournamentTeamMemberRepository.UpdateEntity(reserve, this.UserContextReader);
 
-            await this.SaveAsync();
+                foreach (var match in toRepoint)
+                {
+                    if (match.HomeUserId == request.StarterUserId) match.HomeUserId = request.ReserveUserId;
+                    if (match.AwayUserId == request.StarterUserId) match.AwayUserId = request.ReserveUserId;
+
+                    await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
+                }
+
+                await this.SaveAsync();
+            }
+            finally
+            {
+                await this.AppUnitOfWork.TournamentRepository.ReleaseAdvancementLock(tournamentId);
+            }
 
             await InvalidateCache(tournament.Id!.Value);
             await cacheService.RemoveByPatternAsync($"pdf:bracket:{tournament.Id!.Value}:*");

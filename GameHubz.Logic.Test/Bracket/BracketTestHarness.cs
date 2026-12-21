@@ -10,6 +10,8 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Moq;
+using Npgsql;
+using NUnit.Framework;
 
 using GameHubz.Common.Interfaces;
 using GameHubz.Common.Models;
@@ -64,7 +66,16 @@ namespace GameHubz.Logic.Test.Bracket
         /// <summary>The Admin/owner user id the mocked token resolves to.</summary>
         public static Guid OwnerUserId => Guid.Parse(Consts.TestUserId);
 
-        public BracketTestHarness(bool useSqlite = false)
+        /// <summary>Attached to the next context only, so a race test can pause one request at a chosen point.</summary>
+        public IInterceptor? NextInterceptor { get; set; }
+
+        /// <summary>
+        /// Variable holding the connection string of a disposable PostgreSQL database. Tests that need a
+        /// real server are skipped without it, so the release check (test-release.ps1, CI) sets it.
+        /// </summary>
+        public const string PostgresVariable = "GAMEHUBZ_QUERY_TEST_POSTGRES";
+
+        public BracketTestHarness(bool useSqlite = false, bool usePostgres = false)
         {
             localization = new LocalizationServiceFactory().CreateService();
             UserContext = new UserContextReaderFactory().CreateService();
@@ -72,7 +83,17 @@ namespace GameHubz.Logic.Test.Bracket
             searchService = new SearchServiceFactory().CreateService();
             serviceFunctions = new ServiceFunctionsFactory().CreateService();
 
-            if (useSqlite)
+            if (usePostgres)
+            {
+                var connectionString = Environment.GetEnvironmentVariable(PostgresVariable);
+                if (string.IsNullOrEmpty(connectionString))
+                    Assert.Ignore($"Requires a disposable PostgreSQL database in {PostgresVariable}.");
+
+                var schemaConnection = PostgresSchema(connectionString);
+                newContext = () => new ApplicationContext(
+                    Intercepted(new DbContextOptionsBuilder<ApplicationContext>().UseNpgsql(schemaConnection)).Options);
+            }
+            else if (useSqlite)
             {
                 // Foreign Keys=False: these tests exercise bracket math, not referential integrity.
                 // Disabling FK enforcement keeps seeding identical to the in-memory provider (no need to
@@ -85,11 +106,8 @@ namespace GameHubz.Logic.Test.Bracket
                 sqliteConnection.CreateFunction("pg_advisory_lock", (long key) => 1L);
                 sqliteConnection.CreateFunction("pg_advisory_unlock", (long key) => 1L);
 
-                var sqliteOptions = new DbContextOptionsBuilder<TestApplicationContext>()
-                    .UseSqlite(sqliteConnection)
-                    .Options;
-
-                newContext = () => new TestApplicationContext(sqliteOptions);
+                newContext = () => new TestApplicationContext(
+                    Intercepted(new DbContextOptionsBuilder<TestApplicationContext>().UseSqlite(sqliteConnection)).Options);
 
                 using var init = newContext();
                 init.Database.EnsureCreated();
@@ -102,6 +120,45 @@ namespace GameHubz.Logic.Test.Bracket
 
                 newContext = () => new ApplicationContext(inMemoryOptions);
             }
+        }
+
+        private static string? preparedPostgres;
+
+        // The harness never cleans up after itself, while the other PostgreSQL tests expect to be alone
+        // in the public schema. So it works in a schema of its own, recreated once per test run.
+        private static string PostgresSchema(string connectionString)
+        {
+            if (preparedPostgres != null) return preparedPostgres;
+
+            // First, because EnsureCreated does nothing once any schema of the database has tables.
+            using var shared = new ApplicationContext(
+                new DbContextOptionsBuilder<ApplicationContext>().UseNpgsql(connectionString).Options);
+            shared.Database.EnsureCreated();
+            shared.Database.ExecuteSqlRaw("DROP SCHEMA IF EXISTS bracket_harness CASCADE; CREATE SCHEMA bracket_harness;");
+
+            var builder = new NpgsqlConnectionStringBuilder(connectionString)
+            {
+                SearchPath = "bracket_harness",
+                // Same as Foreign Keys=False below: the seeds leave out the user graph.
+                Options = "-c session_replication_role=replica",
+            };
+            using var own = new ApplicationContext(
+                new DbContextOptionsBuilder<ApplicationContext>().UseNpgsql(builder.ConnectionString).Options);
+            own.Database.ExecuteSqlRaw(own.Database.GenerateCreateScript());
+
+            return preparedPostgres = builder.ConnectionString;
+        }
+
+        private DbContextOptionsBuilder<T> Intercepted<T>(DbContextOptionsBuilder<T> builder)
+            where T : DbContext
+        {
+            if (NextInterceptor != null)
+            {
+                builder.AddInterceptors(NextInterceptor);
+                NextInterceptor = null;
+            }
+
+            return builder;
         }
 
         /// <summary>
@@ -365,6 +422,35 @@ namespace GameHubz.Logic.Test.Bracket
 
             ctx.SaveChanges();
         }
+
+        /// <summary>TournamentTeamService acting as a specific user — drives the captain's lineup swap.</summary>
+        public TournamentTeamService NewTournamentTeamServiceAsUser(Guid userId)
+        {
+            var factory = new TestUnitOfWorkFactory(newContext(), localization);
+            var reader = BuildReader(userId, "User");
+
+            return new TournamentTeamService(
+                factory, reader, localization, Cache, Notifications, BuildBadgeService(factory, reader),
+                new TournamentAuthorizationService(factory, reader, localization, Cache, userHubService: null!),
+                null!);
+        }
+
+        /// <summary>TournamentParticipantService as the default (admin) user — drives the player swap.</summary>
+        public TournamentParticipantService NewTournamentParticipantService()
+        {
+            var factory = new TestUnitOfWorkFactory(newContext(), localization);
+
+            return new TournamentParticipantService(
+                factory, mapper, localization, new Mock<IValidator<TournamentParticipantEntity>>().Object,
+                searchService, serviceFunctions, UserContext, Cache,
+                new TournamentAuthorizationService(factory, UserContext, localization, Cache, userHubService: null!),
+                BuildBadgeService(factory, UserContext), Notifications,
+                new ConfigurationBuilder().AddInMemoryCollection().Build());
+        }
+
+        private BadgeService BuildBadgeService(IUnitOfWorkFactory factory, IUserContextReader reader) => new(
+            factory, reader, localization, new Mock<IHubContext<UserHub>>().Object,
+            new BadgeRefreshQueue(new Mock<IServiceScopeFactory>().Object, NullLogger<BadgeRefreshQueue>.Instance));
 
         public HubService NewHubService() => new HubService(
             new TestUnitOfWorkFactory(newContext(), localization), mapper,

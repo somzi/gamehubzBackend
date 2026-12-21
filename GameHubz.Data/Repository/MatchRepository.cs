@@ -936,6 +936,50 @@ namespace GameHubz.Data.Repository
             return affected > 0;
         }
 
+        // A proposal must never write a whole Match row: the row was read before the caller got the
+        // tournament lock, and a result confirmed in between would be written back out with it.
+        public async Task<bool> TrySaveProposal(
+            Guid matchId,
+            int homeScore,
+            int awayScore,
+            string? gamesJson,
+            Guid proposedByUserId,
+            DateTime modifiedOn)
+        {
+            int affected = await this.BaseDbSet()
+                .Where(m => m.Id == matchId
+                    && m.Status != MatchStatus.Completed
+                    && m.Status != MatchStatus.NoShow
+                    && (m.ProposedByUserId == null || m.ProposedByUserId == proposedByUserId))
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(m => m.ProposedHomeScore, homeScore)
+                    .SetProperty(m => m.ProposedAwayScore, awayScore)
+                    .SetProperty(m => m.ProposedGamesJson, gamesJson)
+                    .SetProperty(m => m.ProposedByUserId, proposedByUserId)
+                    .SetProperty(m => m.ModifiedOn, modifiedOn)
+                    .SetProperty(m => m.ModifiedBy, proposedByUserId));
+
+            return affected > 0;
+        }
+
+        public async Task<bool> TryClearProposal(Guid matchId, Guid proposedByUserId, Guid modifiedBy, DateTime modifiedOn)
+        {
+            int affected = await this.BaseDbSet()
+                .Where(m => m.Id == matchId
+                    && m.Status != MatchStatus.Completed
+                    && m.Status != MatchStatus.NoShow
+                    && m.ProposedByUserId == proposedByUserId)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(m => m.ProposedHomeScore, (int?)null)
+                    .SetProperty(m => m.ProposedAwayScore, (int?)null)
+                    .SetProperty(m => m.ProposedGamesJson, (string?)null)
+                    .SetProperty(m => m.ProposedByUserId, (Guid?)null)
+                    .SetProperty(m => m.ModifiedOn, modifiedOn)
+                    .SetProperty(m => m.ModifiedBy, modifiedBy));
+
+            return affected > 0;
+        }
+
         /// <summary>
         /// Saves the proposal and claims the same check-in marker in one write. The proposal path and
         /// deadline sweep race through conditional updates on this row, so a proposal awaiting

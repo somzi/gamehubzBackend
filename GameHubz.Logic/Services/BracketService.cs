@@ -3681,10 +3681,21 @@ namespace GameHubz.Logic.Services
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.CannotRejectOwnProposal"]);
             }
 
-            ClearProposal(match);
+            // A confirmation of the same report may be finishing right now. Wait for it, then clear only
+            // the proposal columns, and only while the match is still undecided: writing back the row
+            // read above would wipe a result confirmed in between.
+            await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(match.TournamentId);
+            try
+            {
+                if (!await this.AppUnitOfWork.MatchRepository.TryClearProposal(
+                        matchId, match.ProposedByUserId.Value, currentUser.UserId, DateTime.UtcNow))
+                    throw await UndecidedMatchLostAsync(matchId, "BusinessRule.NoPendingResultReject");
+            }
+            finally
+            {
+                await this.AppUnitOfWork.TournamentRepository.ReleaseAdvancementLock(match.TournamentId);
+            }
 
-            await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
-            await this.SaveAsync();
             await cacheService.RemoveByPatternAsync($"bracket:{match.TournamentId}:*");
             await cacheService.RemoveByPatternAsync($"bracket:v3:{match.TournamentId}:*");
             await cacheService.RemoveAsync($"league_standings:{match.TournamentId}");
@@ -3697,6 +3708,16 @@ namespace GameHubz.Logic.Services
             // The rejected proposal also sat in the managers' pending-approvals count — refresh
             // their bracket-tab pill live (a non-playing organizer gets no participant push).
             await this.badgeService.PushToTournamentManagersAsync(match.TournamentId);
+        }
+
+        // Why a conditional proposal write found nothing to change.
+        private async Task<BusinessRuleException> UndecidedMatchLostAsync(Guid matchId, string otherwise)
+        {
+            var current = await this.AppUnitOfWork.MatchRepository.GetSides(matchId);
+            return new BusinessRuleException(this.LocalizationService[
+                current == null ? "BusinessRule.MatchNotFound"
+                : IsFinished(current.Status) ? "BusinessRule.MatchAlreadyCompleted"
+                : otherwise]);
         }
 
         /// <summary>
@@ -4692,7 +4713,7 @@ namespace GameHubz.Logic.Services
             // rejecting the proposal did not undo it — ClearProposal only clears the four proposal
             // columns — so the sweep's "CheckInResolvedOn == null" filter dropped the fixture for good
             // and the no-show dodged the forfeit. Before the window there is no ready check to close,
-            // so the proposal takes the ordinary tracked path below.
+            // so the proposal takes the ordinary path below.
             //
             // Both writes are serialised with a bracket swap and re-checked under the lock, like
             // FinalizeMatchResult: a proposal must not land on a fixture whose players were swapped
@@ -4710,6 +4731,15 @@ namespace GameHubz.Logic.Services
                 // lock, so two reports racing for an open match cannot both get through.
                 if (committed.ProposedByUserId.HasValue && committed.ProposedByUserId.Value != currentUser.UserId)
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.OpponentAlreadyReported"]);
+
+                // A result confirmed (or a level series parked for its tiebreak) while this request
+                // waited is recorded play. A kick-off agreed in the meantime is not: that changes only
+                // Pending to Scheduled, and the write below leaves the schedule alone.
+                if (IsFinished(committed.Status))
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchAlreadyCompleted"]);
+                if (committed.Status != match.Status
+                    && (committed.Status == MatchStatus.TieBreakRequired || match.Status == MatchStatus.TieBreakRequired))
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
 
                 match.ProposedHomeScore = series.HomeScore;
                 match.ProposedAwayScore = series.AwayScore;
@@ -4745,8 +4775,18 @@ namespace GameHubz.Logic.Services
                 }
                 else
                 {
-                    await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
-                    await this.SaveAsync();
+                    DateTime savedOn = DateTime.UtcNow;
+                    if (!await this.AppUnitOfWork.MatchRepository.TrySaveProposal(
+                            match.Id!.Value,
+                            series.HomeScore,
+                            series.AwayScore,
+                            match.ProposedGamesJson,
+                            currentUser.UserId,
+                            savedOn))
+                        throw await UndecidedMatchLostAsync(match.Id.Value, "BusinessRule.OpponentAlreadyReported");
+
+                    match.ModifiedOn = savedOn;
+                    match.ModifiedBy = currentUser.UserId;
                 }
             }
             finally
