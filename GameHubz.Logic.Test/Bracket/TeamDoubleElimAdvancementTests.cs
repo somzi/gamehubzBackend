@@ -6,6 +6,7 @@ using NUnit.Framework;
 
 using GameHubz.DataModels.Enums;
 using GameHubz.DataModels.Models;
+using GameHubz.Logic.Exceptions;
 
 namespace GameHubz.Logic.Test.Bracket
 {
@@ -96,6 +97,31 @@ namespace GameHubz.Logic.Test.Bracket
         }
 
         // Reports every sub-match of one fixture, home or away sweeping it.
+        [Test]
+        public async Task PlayedResetGame_SurvivesGrandFinalCorrectionAndBlocksRevert()
+        {
+            var h = new BracketTestHarness(useSqlite: true);
+            var tid = await h.SeedTeamTournamentAsync(TournamentFormat.DoubleElimination, 4, TeamSize);
+            await h.NewService().GenerateTeamDoubleEliminationBracket(tid);
+            await PlayOutAsync(h, tid, grandFinalHomeWins: false);
+            var reset = h.TeamMatches(tid).Single(tm => tm.IsGrandFinalReset);
+            var grandFinal = h.TeamMatches(tid).Single(tm => tm.NextTeamMatchId == reset.Id);
+            var game = h.Matches(tid).First(m => m.TeamMatchId == reset.Id);
+            var prior = h.Matches(tid).First(m => m.TeamMatchId == grandFinal.Id);
+            await h.NewService().UpdateMatchResult(new MatchResultDto
+            {
+                MatchId = game.Id!.Value, TournamentId = tid, HomeScore = 3, AwayScore = 1,
+            });
+            await h.NewService().UpdateMatchResult(new MatchResultDto
+            {
+                MatchId = prior.Id!.Value, TournamentId = tid, HomeScore = 1, AwayScore = 3,
+            });
+            Assert.ThrowsAsync<BusinessRuleException>(() => h.NewService().RevertMatchResult(prior.Id.Value, cascade: true));
+            var saved = h.Match(game.Id.Value);
+            Assert.That((saved.TeamMatchId, saved.Status, saved.HomeUserScore, saved.AwayUserScore),
+                Is.EqualTo((reset.Id, MatchStatus.Completed, 3, 1)));
+        }
+
         private static async Task ReportFixtureAsync(BracketTestHarness harness, Guid tournamentId, Guid teamMatchId, bool homeWins)
         {
             var subMatches = harness.Matches(tournamentId).Where(m => m.TeamMatchId == teamMatchId).ToList();

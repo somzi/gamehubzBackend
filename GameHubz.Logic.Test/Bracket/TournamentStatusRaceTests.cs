@@ -258,6 +258,170 @@ public class TournamentStatusRaceTests
         ctx.SaveChanges();
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ResetAndScore_OnlyFirstWriterSucceedsAndAllPlayedGamesSurvive(bool resetWaits)
+    {
+        var h = new BracketTestHarness(useSqlite: true);
+        var tid = await h.SeedSoloTournamentAsync(TournamentFormat.GroupStageWithKnockout, 8);
+        await h.NewService().GenerateGroupStageWithKnockout(tid, numberOfGroups: 2, qualifiersPerGroup: 2);
+        var group = h.Stages(tid).Single(s => s.Type == StageType.GroupStage);
+        Task Score(BracketService service, Guid id) => service.UpdateMatchResult(new MatchResultDto
+        {
+            MatchId = id, TournamentId = tid, HomeScore = 2, AwayScore = 1,
+        });
+        var groups = h.Matches(tid).Where(m => m.TournamentStageId == group.Id).OrderBy(m => m.RoundNumber).ToList();
+        foreach (var m in groups) await Score(h.NewService(), m.Id!.Value);
+        var ko = h.Matches(tid).First(m => m.TournamentStageId != group.Id &&
+            m.HomeParticipantId.HasValue && m.AwayParticipantId.HasValue);
+
+        var gate = new ResultGate();
+        using var intercepted = Intercepted(h, gate);
+        var service = ResultService(h, intercepted);
+        Task waiting = resetWaits ? service.ResetKnockoutStage(tid) : Score(service, ko.Id!.Value);
+        try
+        {
+            await Task.WhenAny(gate.Entered.Task, waiting).WaitAsync(TimeSpan.FromSeconds(15));
+            if (waiting.IsCompleted) await waiting;
+            Assert.That(gate.Entered.Task.IsCompleted, Is.True);
+            if (resetWaits)
+                await Score(h.NewService(), ko.Id!.Value);
+            else
+                await h.NewService().ResetKnockoutStage(tid);
+        }
+        finally { gate.Resume.TrySetResult(); }
+
+        Assert.ThrowsAsync<BusinessRuleException>(async () => await waiting.WaitAsync(TimeSpan.FromSeconds(15)));
+        var saved = h.Matches(tid);
+        Assert.That(saved.Where(m => m.TournamentStageId == group.Id && m.Status == MatchStatus.Completed)
+            .Select(m => m.Id), Is.EquivalentTo(groups.Select(m => m.Id)));
+        Assert.That(saved.Any(m => m.Id == ko.Id), Is.EqualTo(resetWaits));
+
+        using var ctx = h.ReadContext();
+        var repo = new TestUnitOfWorkFactory(ctx, new LocalizationServiceFactory().CreateService())
+            .CreateAppUnitOfWork().MatchRepository;
+        foreach (var home in new[] { true, false })
+        {
+            var participantId = (home ? ko.HomeParticipantId : ko.AwayParticipantId)!.Value;
+            var userId = h.ParticipantUserId(participantId);
+            var expected = groups.Count(m => m.HomeParticipantId == participantId || m.AwayParticipantId == participantId)
+                + (resetWaits ? 1 : 0);
+            var history = await repo.GetLastMatchesByUserId(userId, 10, 0);
+            Assert.That(history.Count, Is.EqualTo(expected));
+            Assert.That((await repo.GetStatsByUserId(userId)).TotalMatches, Is.EqualTo(expected));
+            if (resetWaits)
+            {
+                var row = history.Single(m => m.MatchId == ko.Id);
+                Assert.That((row.UserScore, row.OpponentScore), Is.EqualTo(home ? (2, 1) : (1, 2)));
+            }
+        }
+    }
+
+    // Only run against the explicitly supplied disposable database used by the query tests.
+    // The competing request must be waiting in PostgreSQL before the first one writes.
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Postgres_ResetAndScore_SerializeOnTheSameTournament(bool resetWaits)
+    {
+        var postgres = Environment.GetEnvironmentVariable("GAMEHUBZ_QUERY_TEST_POSTGRES");
+        if (string.IsNullOrEmpty(postgres)) Assert.Ignore("Requires disposable PostgreSQL database");
+        var options = new DbContextOptionsBuilder<ApplicationContext>().UseNpgsql(postgres).Options;
+        await using var seed = new ApplicationContext(options);
+        await seed.Database.EnsureCreatedAsync();
+        var role = new UserRoleEntity { Id = Guid.NewGuid() };
+        UserEntity Player(Guid id) => new()
+        {
+            Id = id, UserRole = role, Username = id.ToString("N"), Email = id + "@example.invalid",
+        };
+        var owner = Player(BracketTestHarness.OwnerUserId);
+        var other = Player(Guid.NewGuid());
+        var tid = Guid.NewGuid();
+        var cup = new TournamentEntity
+        {
+            Id = tid, Name = "Reset race", Status = TournamentStatus.InProgress, BestOf = 1,
+            Hub = new HubEntity { Id = Guid.NewGuid(), Name = "Reset hub", User = owner },
+            Format = TournamentFormat.GroupStageWithKnockout,
+        };
+        var group = new TournamentStageEntity { Id = Guid.NewGuid(), Tournament = cup, Type = StageType.GroupStage, Order = 1 };
+        var knockout = new TournamentStageEntity
+        {
+            Id = Guid.NewGuid(), Tournament = cup, Type = StageType.SingleEliminationBracket, Order = 2,
+        };
+        var final = new MatchEntity
+        {
+            Id = Guid.NewGuid(), Tournament = cup, TournamentStage = knockout, Stage = MatchStage.Final,
+            RoundNumber = 2, MatchOrder = 0, Status = MatchStatus.Pending, BestOf = 1,
+        };
+        var id = Guid.NewGuid();
+        var match = new MatchEntity
+        {
+            Id = id, Tournament = cup, TournamentStage = knockout, Stage = MatchStage.SemiFinal, NextMatch = final,
+            RoundNumber = 1, MatchOrder = 0, Status = MatchStatus.Scheduled, BestOf = 1,
+            HomeParticipant = new TournamentParticipantEntity { Id = Guid.NewGuid(), Tournament = cup, User = owner },
+            AwayParticipant = new TournamentParticipantEntity { Id = Guid.NewGuid(), Tournament = cup, User = other },
+        };
+        var sibling = new MatchEntity
+        {
+            Id = Guid.NewGuid(), Tournament = cup, TournamentStage = knockout, Stage = MatchStage.SemiFinal,
+            NextMatch = final, RoundNumber = 1, MatchOrder = 1, Status = MatchStatus.Scheduled, BestOf = 1,
+            HomeParticipant = new TournamentParticipantEntity { Id = Guid.NewGuid(), Tournament = cup, User = Player(Guid.NewGuid()) },
+            AwayParticipant = new TournamentParticipantEntity { Id = Guid.NewGuid(), Tournament = cup, User = Player(Guid.NewGuid()) },
+        };
+        seed.AddRange(group, match, sibling);
+        await seed.SaveChangesAsync();
+        try
+        {
+            var h = new BracketTestHarness();
+            await using var first = new ApplicationContext(options);
+            await using var second = new ApplicationContext(options);
+            var lockRepo = new TestUnitOfWorkFactory(first, new LocalizationServiceFactory().CreateService())
+                .CreateAppUnitOfWork().TournamentRepository;
+            Task Run(ApplicationContext ctx, bool reset)
+            {
+                var service = ResultService(h, ctx);
+                return reset ? service.ResetKnockoutStage(tid) : service.UpdateMatchResult(new MatchResultDto
+                {
+                    MatchId = id, TournamentId = tid, HomeScore = 2, AwayScore = 1,
+                });
+            }
+
+            // Session locks are reentrant. Hold the first service's lock until its write commits.
+            await lockRepo.AcquireAdvancementLock(tid);
+            var waiting = Run(second, resetWaits);
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                while (!await first.Database.SqlQueryRaw<bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted " +
+                    "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS \"Value\"").SingleAsync(timeout.Token))
+                {
+                    if (waiting.IsCompleted) { await waiting; Assert.Fail("The second operation bypassed the lock"); }
+                    await Task.Delay(20, timeout.Token);
+                }
+                await Run(first, !resetWaits);
+            }
+            finally { await lockRepo.ReleaseAdvancementLock(tid); }
+
+            Assert.ThrowsAsync<BusinessRuleException>(async () => await waiting.WaitAsync(TimeSpan.FromSeconds(15)));
+            var saved = await seed.Set<MatchEntity>().AsNoTracking().SingleOrDefaultAsync(m => m.Id == id);
+            Assert.That(saved != null, Is.EqualTo(resetWaits));
+            if (resetWaits)
+                Assert.That((saved!.Status, saved.HomeUserScore, saved.AwayUserScore), Is.EqualTo((MatchStatus.Completed, 2, 1)));
+        }
+        finally
+        {
+            // The seed context tracks only this test's rows. A successful reset already removed the fixture.
+            if (!await seed.Set<MatchEntity>().AnyAsync(m => m.Id == id))
+            {
+                seed.Entry(match).State = EntityState.Detached;
+                seed.Entry(sibling).State = EntityState.Detached;
+                seed.Entry(final).State = EntityState.Detached;
+            }
+            seed.RemoveRange(seed.ChangeTracker.Entries().Select(e => e.Entity).ToArray());
+            await seed.SaveChangesAsync();
+        }
+    }
+
     private static BracketService ResultService(BracketTestHarness h, ApplicationContext context)
     {
         var loc = new LocalizationServiceFactory().CreateService();

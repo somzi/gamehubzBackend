@@ -133,6 +133,8 @@ namespace GameHubz.Data.Repository
                 .Where(m => m.Id == matchId)
                 .Select(m => new MatchSidesRow
                 {
+                    Status = m.Status,
+                    WinnerParticipantId = m.WinnerParticipantId,
                     HomeParticipantId = m.HomeParticipantId,
                     AwayParticipantId = m.AwayParticipantId,
                     HomeUserId = m.HomeUserId,

@@ -8,6 +8,10 @@ namespace GameHubz.DataModels.Models
     /// </summary>
     public sealed class MatchSidesRow
     {
+        public GameHubz.DataModels.Enums.MatchStatus Status { get; set; }
+
+        public Guid? WinnerParticipantId { get; set; }
+
         public Guid? HomeParticipantId { get; set; }
 
         public Guid? AwayParticipantId { get; set; }

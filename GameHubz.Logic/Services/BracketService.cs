@@ -398,72 +398,21 @@ namespace GameHubz.Logic.Services
             if (!await this.tournamentAuth.CanManageTournamentAsync(tournamentId, currentUser))
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffResetBracket"]);
 
-            var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(tournamentId);
-
-            // Only a group stage feeding a knockout can be reset this way (order 1 = groups, 2 = knockout).
-            var groupStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 1);
-            if (groupStage == null || groupStage.Type != StageType.GroupStage)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoGroupStageNoBracket"]);
-
-            var knockoutStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 2);
-            if (knockoutStage == null)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoKnockoutStage"]);
-
-            // Gather all knockout stages (WB + LB for double elim) so a played LB match still blocks reset.
-            var stageIds = new List<Guid> { knockoutStage.Id!.Value };
-            if (knockoutStage.Type == StageType.DoubleEliminationWinnersBracket)
+            await WithAdvancementLockAsync(tournamentId, async () =>
             {
-                var lbStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 3);
-                if (lbStage != null && lbStage.Type == StageType.DoubleEliminationLosersBracket)
-                    stageIds.Add(lbStage.Id!.Value);
-            }
+                await EnsureTournamentStillRunningAsync(tournamentId);
+                var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(tournamentId);
+                var groupStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 1);
+                if (groupStage?.Type != StageType.GroupStage)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoGroupStageNoBracket"]);
 
-            // Refuse if any 2-sided knockout match has kicked off. Byes (one side null) hold a
-            // Completed status as a bookkeeping artefact from the draw, not a played result, so
-            // they're excluded from the check. Once a real fixture has anything reported on it the
-            // organiser must revert those results individually before another reset is allowed —
-            // otherwise a reset would silently discard played fixtures. Status alone does not say
-            // that: a tie stays Pending while its games are being played, and a proposal waiting
-            // for approval leaves a match Pending or Scheduled.
-            int totalKnockoutMatches = 0;
-            bool anyPlayed = false;
-            foreach (var stageId in stageIds)
-            {
-                if (tournament.IsTeamTournament)
-                {
-                    var teamMatches = await this.AppUnitOfWork.TeamMatchRepository.GetByStageId(stageId);
-                    totalKnockoutMatches += teamMatches.Count;
-                    if (teamMatches.Any(tm => tm.HomeTeamParticipantId.HasValue
-                                           && tm.AwayTeamParticipantId.HasValue
-                                           && !IsOpenTeamMatch(tm)))
-                    {
-                        anyPlayed = true;
-                    }
-                }
-                else
-                {
-                    var matches = await this.AppUnitOfWork.MatchRepository.GetByStageId(stageId);
-                    totalKnockoutMatches += matches.Count;
-                    if (matches.Any(m => m.HomeParticipantId.HasValue
-                                      && m.AwayParticipantId.HasValue
-                                      && !IsOpenMatch(m)))
-                    {
-                        anyPlayed = true;
-                    }
-                }
-            }
+                var knockoutStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 2);
+                if (knockoutStage == null)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoKnockoutStage"]);
 
-            if (totalKnockoutMatches == 0)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.BracketNotDrawnYet"]);
-
-            if (anyPlayed)
-                throw new BusinessRuleException(
-                    tournament.Status == TournamentStatus.Completed
-                        ? this.LocalizationService["BusinessRule.TournamentAlreadyCompleted"]
-                        : this.LocalizationService["BusinessRule.KnockoutPlayedRevertFirst"]);
-
-            await TearDownKnockoutMatchesAsync(tournament, knockoutStage);
-            await this.SaveAsync();
+                await TearDownKnockoutMatchesAsync(tournament, knockoutStage);
+                await this.SaveAsync();
+            });
             await InvalidateTournamentBracketCaches(tournamentId);
         }
 
@@ -797,17 +746,16 @@ namespace GameHubz.Logic.Services
             => m.HomeParticipantId.HasValue != m.AwayParticipantId.HasValue
                && m.Status == MatchStatus.Completed
                && m.WinnerParticipantId == (m.HomeParticipantId ?? m.AwayParticipantId)
-               && string.IsNullOrEmpty(m.GamesJson);
+               && !m.HasRecordedPlay && !HasPendingReport(m);
 
-        // Nothing reported in any form. Status alone is not enough: a proposal waiting for approval
-        // leaves the match Pending or Scheduled.
+        // A proposal waiting for approval leaves the match Pending or Scheduled.
+        private static bool HasPendingReport(MatchEntity m)
+            => m.ProposedByUserId.HasValue || m.ProposedHomeScore.HasValue || m.ProposedAwayScore.HasValue
+               || !string.IsNullOrEmpty(m.ProposedGamesJson);
+
         private static bool IsOpenMatch(MatchEntity m)
             => (m.Status == MatchStatus.Pending || m.Status == MatchStatus.Scheduled)
-               && !m.WinnerParticipantId.HasValue
-               && m.ProposedByUserId == null
-               && m.ProposedHomeScore == null
-               && string.IsNullOrEmpty(m.GamesJson)
-               && string.IsNullOrEmpty(m.ProposedGamesJson);
+               && !m.WinnerParticipantId.HasValue && !m.HasRecordedPlay && !HasPendingReport(m);
 
         private static bool IsTeamByeRecord(TeamMatchEntity tm)
             => tm.HomeTeamParticipantId.HasValue != tm.AwayTeamParticipantId.HasValue
@@ -881,10 +829,9 @@ namespace GameHubz.Logic.Services
             await this.AppUnitOfWork.TournamentParticipantRepository.UpdateEntity(b, this.UserContextReader);
         }
 
-        // Hard-deletes every match in the knockout stage(s): the single-elim / WB stage plus, for
-        // double-elimination, the losers bracket that sits at the next order. Returns the number of
-        // fixtures removed so callers can tell an already-drawn bracket from an empty one.
-        private async Task<int> TearDownKnockoutMatchesAsync(TournamentEntity tournament, TournamentStageEntity knockoutStage)
+        // Validate and remove the unplayed knockout fixtures under the tournament lock.
+        // Double elimination includes both the winners and losers brackets.
+        private async Task TearDownKnockoutMatchesAsync(TournamentEntity tournament, TournamentStageEntity knockoutStage)
         {
             var stageIds = await KnockoutStageIdsAsync(tournament.Id!.Value, knockoutStage);
 
@@ -904,6 +851,17 @@ namespace GameHubz.Logic.Services
                 }
             }
 
+            // Validate precisely the rows being removed, including games of a pending team tie.
+            // A one-sided bye can be Completed without a result. Never exempt recorded play.
+            if (teamMatches.Count == 0 && matches.Count == 0)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.BracketNotDrawnYet"]);
+
+            if (teamMatches.Any(tm => !IsTeamByeRecord(tm) && !IsOpenTeamMatch(tm))
+                || matches.Any(m => !IsOpenMatch(m) && !IsSoloByeRecord(m)))
+                throw new BusinessRuleException(tournament.Status == TournamentStatus.Completed
+                    ? this.LocalizationService["BusinessRule.TournamentAlreadyCompleted"]
+                    : this.LocalizationService["BusinessRule.KnockoutPlayedRevertFirst"]);
+
             // Chat and read cursors cascade with the match (migration 86); evidence deliberately does not.
             await EnsureNoEvidenceBeforeDeleteAsync(matches.Select(m => m.Id!.Value).ToList());
 
@@ -911,8 +869,6 @@ namespace GameHubz.Logic.Services
                 await this.AppUnitOfWork.MatchRepository.HardDeleteEntity(m);
             foreach (var tm in teamMatches)
                 await this.AppUnitOfWork.TeamMatchRepository.HardDeleteEntity(tm);
-
-            return tournament.IsTeamTournament ? teamMatches.Count : matches.Count;
         }
 
         /// <summary>
@@ -2702,6 +2658,29 @@ namespace GameHubz.Logic.Services
                 },
                 request.Games ?? new List<SeriesGame>());
 
+        // Hold the tournament lock across validation and commit. A failed multi-step
+        // correction must roll back all earlier saves, including downstream reopens.
+        private async Task WithAdvancementLockAsync(Guid tournamentId, Func<Task> write, bool transactional = true)
+        {
+            var tournaments = this.AppUnitOfWork.TournamentRepository;
+            await tournaments.AcquireAdvancementLock(tournamentId);
+            try
+            {
+                if (transactional)
+                    await this.AppUnitOfWork.ExecuteInTransactionAsync(async () =>
+                    {
+                        await write();
+                        return true;
+                    });
+                else
+                    await write();
+            }
+            finally
+            {
+                await tournaments.ReleaseAdvancementLock(tournamentId);
+            }
+        }
+
         // Check before a cascade can reopen downstream matches or undo standings.
         private async Task<TournamentApprovalContext> GetWritableResultContext(Guid tournamentId)
         {
@@ -2726,21 +2705,6 @@ namespace GameHubz.Logic.Services
             // Team sub-matches always carry both participant ids, so they pass through.
             if (!match.TeamMatchId.HasValue && (!match.HomeParticipantId.HasValue || !match.AwayParticipantId.HasValue))
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasNoOpponent"]);
-
-            MatchEntity? nextMatch = null;
-            if (match.NextMatchId.HasValue)
-            {
-                nextMatch = match.NextMatch
-                    ?? await this.AppUnitOfWork.MatchRepository.GetByIdOrThrowIfNull(match.NextMatchId.Value);
-            }
-
-            // Semi-finals with a third-place play-off link their loser into this match.
-            MatchEntity? loserBracketMatch = null;
-            if (match.NextMatchLoserBracketId.HasValue)
-            {
-                loserBracketMatch = match.NextMatchLoserBracket
-                    ?? await this.AppUnitOfWork.MatchRepository.GetByIdOrThrowIfNull(match.NextMatchLoserBracketId.Value);
-            }
 
             var currentUser = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
@@ -2825,73 +2789,91 @@ namespace GameHubz.Logic.Services
                 return;
             }
 
-            // 1. REVERT LOGIC
-            if (match.Status == MatchStatus.Completed)
+            await CommitResultAsync(match, series, request.Cascade, isPrivileged);
+        }
+
+        // Read the onward fixtures only after the lock. A correction can save several rounds
+        // before the replacement score is applied, so roll them all back on any later failure.
+        private async Task CommitResultAsync(MatchEntity match, SubmittedSeries series, bool cascade = false, bool isPrivileged = false)
+        {
+            bool correcting = match.Status == MatchStatus.Completed || (match.TeamMatchId.HasValue && match.Status == MatchStatus.NoShow);
+            bool hadProposal = match.ProposedByUserId.HasValue;
+            bool parked = IsPendingSoloTieBreak(match, series);
+            bool inPlace = false;
+            var reopened = new List<MatchEntity>();
+
+            await WithAdvancementLockAsync(match.TournamentId, async () =>
             {
-                // Same-winner in-place edit (solo elimination): only the score line changes while the
-                // winner — and therefore everything that advanced downstream — stays identical, so there
-                // is nothing to revert and no downstream lock to honour. This is the common "typed the
-                // wrong score" fix; a cascade here would needlessly wipe already-played downstream results.
-                if (!match.TeamMatchId.HasValue
-                    && IsElimination(match.TournamentStage?.Type)
-                    && WinnerSideUnchanged(match, series.HomeScore, series.AwayScore))
+                var current = await EnsureParticipantsUnchangedAsync(match);
+                if (current.Status != match.Status || current.WinnerParticipantId != match.WinnerParticipantId
+                    || current.ProposedByUserId != match.ProposedByUserId)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
+
+                var (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
+                if (match.Status == MatchStatus.Completed)
                 {
-                    await UpdateScoreInPlaceAsync(match, series);
-                    return;
+                    // The same individual winner can still change an aggregate-score team tie.
+                    if (IsElimination(match.TournamentStage?.Type)
+                        && (match.TeamMatchId.HasValue
+                            ? await TeamWinnerUnchangedAsync(match, series)
+                            : match.WinnerParticipantId.HasValue && match.WinnerParticipantId == SeriesWinner(match, series)))
+                    {
+                        await UpdateScoreInPlaceAsync(match, series);
+                        inPlace = true;
+                        return;
+                    }
+
+                    var lockReason = await GetDownstreamLockReasonAsync(match, nextMatch, loserBracketMatch, forEdit: true);
+                    if (lockReason != null)
+                    {
+                        // Default (and every existing client): refuse, naming the downstream match to revert
+                        // first. Opt-in cascade reverts that chain automatically (owner/admin only, solo
+                        // brackets only) so the winner-changing edit can go through.
+                        if (!cascade || match.TournamentStage?.Type == StageType.GroupStage)
+                            throw new BusinessRuleException(lockReason);
+                        if (!isPrivileged)
+                            throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffChangeResultDownstream"]);
+                        if (match.TeamMatchId.HasValue)
+                            throw new BusinessRuleException(this.LocalizationService["BusinessRule.ChangeResultUndoesTeamMatches"]);
+
+                        await CascadeRevertDownstream(match, reopened);
+
+                        // The chain below is reopened now; reload the target and its links from committed state.
+                        match = await this.AppUnitOfWork.MatchRepository.GetWithStage(match.Id!.Value)
+                            ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
+                        (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
+                    }
+
+                    if (match.TournamentStage?.Type == StageType.League || match.TournamentStage?.Type == StageType.GroupStage)
+                    {
+                        // Solo group/league stats are resynced from scratch at the end of FinalizeMatchResult,
+                        // so no explicit revert is needed here. Team matches still revert in place because
+                        // their stats path hasn't been migrated to the resync model yet.
+                        if (match.TeamMatchId.HasValue)
+                            await RevertTeamLeagueMatchStats(match);
+                    }
+                    else if (IsElimination(match.TournamentStage?.Type))
+                    {
+                        if (match.TeamMatchId.HasValue)
+                            await RevertTeamMatchResult(match);
+                        else
+                            await RevertEliminationResult(match, nextMatch, loserBracketMatch);
+                    }
                 }
 
-                var lockReason = await GetDownstreamLockReasonAsync(match, nextMatch, loserBracketMatch, forEdit: true);
-                if (lockReason != null)
-                {
-                    // Default (and every existing client): refuse, naming the downstream match to revert
-                    // first. Opt-in cascade reverts that chain automatically (owner/admin only, solo
-                    // brackets only) so the winner-changing edit can go through.
-                    if (!request.Cascade)
-                        throw new BusinessRuleException(lockReason);
-                    if (!isPrivileged)
-                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffChangeResultDownstream"]);
-                    if (match.TeamMatchId.HasValue)
-                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.ChangeResultUndoesTeamMatches"]);
+                await ReopenVoidedTeamParentForRereportAsync(match, nextMatch, loserBracketMatch);
+                if (parked)
+                    await SaveSoloTieBreakPendingAsync(match, series);
+                else
+                    await FinalizeMatchResult(match, nextMatch, loserBracketMatch, series);
+            }, transactional: correcting);
 
-                    await CascadeRevertDownstream(match);
-
-                    // The chain below is reopened now; reload the target and its links from committed state.
-                    match = await this.AppUnitOfWork.MatchRepository.GetWithStage(request.MatchId)
-                        ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
-                    (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
-                }
-
-                if (match.TournamentStage?.Type == StageType.League || match.TournamentStage?.Type == StageType.GroupStage)
-                {
-                    // Solo group/league stats are resynced from scratch at the end of FinalizeMatchResult,
-                    // so no explicit revert is needed here. Team matches still revert in place because
-                    // their stats path hasn't been migrated to the resync model yet.
-                    if (match.TeamMatchId.HasValue)
-                        await RevertTeamLeagueMatchStats(match);
-                }
-                else if (IsElimination(match.TournamentStage?.Type))
-                {
-                    if (match.TeamMatchId.HasValue)
-                        await RevertTeamMatchResult(match);
-                    else
-                        await RevertEliminationResult(match, nextMatch, loserBracketMatch);
-                }
-            }
-
-            // A late real result over a no-show (double-walkover) team game must reopen a parent
-            // team match the void already closed, or re-finalizing silently fails the Processing claim.
-            await ReopenVoidedTeamParentForRereportAsync(match, nextMatch, loserBracketMatch);
-
-            // A solo knockout series that finished level is reported but undecided: park it in
-            // TieBreakRequired instead of completing it, and wait for the tiebreak series to be
-            // appended. Nothing advances, so there is nothing downstream to keep consistent.
-            if (IsPendingSoloTieBreak(match, series))
-            {
-                await SaveSoloTieBreakPendingAsync(match, series);
-                return;
-            }
-
-            await FinalizeMatchResult(match, nextMatch, loserBracketMatch, series, request.TournamentId);
+            foreach (var item in reopened)
+                await InvalidateMatchCachesAsync(item);
+            if (inPlace || parked)
+                await InvalidateMatchCachesAsync(match);
+            else
+                await PublishFinalResultAsync(match, hadProposal);
         }
 
         /// <summary>
@@ -3086,20 +3068,8 @@ namespace GameHubz.Logic.Services
             match.ScheduledStartTime ??= DateTime.UtcNow;
             ClearProposal(match);
 
-            // Serialised with a bracket swap and re-checked under the lock, like FinalizeMatchResult.
-            await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(match.TournamentId);
-            try
-            {
-                await EnsureParticipantsUnchangedAsync(match);
-                await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
-                await this.SaveAsync();
-            }
-            finally
-            {
-                await this.AppUnitOfWork.TournamentRepository.ReleaseAdvancementLock(match.TournamentId);
-            }
-
-            await InvalidateMatchCachesAsync(match);
+            await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
+            await this.SaveAsync();
         }
 
         /// <summary>
@@ -3224,20 +3194,6 @@ namespace GameHubz.Logic.Services
             if (!match.TeamMatchId.HasValue && (!match.HomeParticipantId.HasValue || !match.AwayParticipantId.HasValue))
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasNoResult"]);
 
-            MatchEntity? nextMatch = null;
-            if (match.NextMatchId.HasValue)
-            {
-                nextMatch = match.NextMatch
-                    ?? await this.AppUnitOfWork.MatchRepository.GetByIdOrThrowIfNull(match.NextMatchId.Value);
-            }
-
-            MatchEntity? loserBracketMatch = null;
-            if (match.NextMatchLoserBracketId.HasValue)
-            {
-                loserBracketMatch = match.NextMatchLoserBracket
-                    ?? await this.AppUnitOfWork.MatchRepository.GetByIdOrThrowIfNull(match.NextMatchLoserBracketId.Value);
-            }
-
             var currentUser = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
             var approvalCtx = await GetWritableResultContext(match.TournamentId);
             bool isPrivileged = await this.tournamentAuth.CanManageTournamentAsync(match.TournamentId, currentUser);
@@ -3251,44 +3207,54 @@ namespace GameHubz.Logic.Services
             if (!isPrivileged && approvalCtx.RequireResultApproval)
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.ResultFinalDelete"]);
 
-            var lockReason = await GetDownstreamLockReasonAsync(match, nextMatch, loserBracketMatch, forEdit: false);
-            if (lockReason != null)
-            {
-                // Default (and every existing client): refuse, naming the downstream match to revert
-                // first. Opt-in cascade reverts that whole chain automatically (owner/admin only, solo
-                // brackets only) so this result can then be deleted.
-                if (!cascade)
-                    throw new BusinessRuleException(lockReason);
-                if (!isPrivileged)
-                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffDeleteResultDownstream"]);
-                if (match.TeamMatchId.HasValue)
-                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.DeleteResultUndoesTeamMatches"]);
-
-                await CascadeRevertDownstream(match);
-
-                // The chain below is reopened now; reload the target and its links from committed state.
-                match = await this.AppUnitOfWork.MatchRepository.GetWithStage(matchId)
-                    ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
-                (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
-            }
-
-            // Capture the result being deleted before the core clears it — the Discord announcement
-            // (sent only after the revert succeeds) names the removed score line.
+            var reopened = new List<MatchEntity>();
             int? revertedHomeScore = match.HomeUserScore;
             int? revertedAwayScore = match.AwayUserScore;
+            await WithAdvancementLockAsync(match.TournamentId, async () =>
+            {
+                await EnsureParticipantsUnchangedAsync(match);
+                var fresh = await this.AppUnitOfWork.MatchRepository.GetWithStage(matchId)
+                    ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
+                if (fresh.Status != match.Status || fresh.HomeUserScore != revertedHomeScore
+                    || fresh.AwayUserScore != revertedAwayScore || fresh.GamesJson != match.GamesJson)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
 
-            await RevertMatchResultCore(match, nextMatch, loserBracketMatch);
+                match = fresh;
+                var (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
+                var lockReason = await GetDownstreamLockReasonAsync(match, nextMatch, loserBracketMatch, forEdit: false);
+                if (lockReason != null)
+                {
+                    // Default (and every existing client): refuse, naming the downstream match to revert
+                    // first. Opt-in cascade reverts that whole chain automatically (owner/admin only, solo
+                    // brackets only) so this result can then be deleted.
+                    if (!cascade || match.TournamentStage?.Type == StageType.GroupStage)
+                        throw new BusinessRuleException(lockReason);
+                    if (!isPrivileged)
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffDeleteResultDownstream"]);
+                    if (match.TeamMatchId.HasValue)
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.DeleteResultUndoesTeamMatches"]);
 
-            // Discord-only announcement (no Expo equivalent exists for reverts).
+                    await CascadeRevertDownstream(match, reopened);
+
+                    // The chain below is reopened now; reload the target and its links from committed state.
+                    match = await this.AppUnitOfWork.MatchRepository.GetWithStage(matchId)
+                        ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
+                    (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
+                }
+                await RevertMatchResultCore(match, nextMatch, loserBracketMatch, reopened);
+            });
+
+            foreach (var item in reopened)
+                await InvalidateMatchCachesAsync(item);
             await this.matchNotifier.MatchReverted(match, revertedHomeScore, revertedAwayScore);
         }
 
         // Core of a single-match revert: undo this match's own advancement / stats, clear its result,
-        // reopen it, and invalidate caches. Split out of RevertMatchResult so the cascade path can
+        // reopen it, and queue cache invalidation for after commit. Split out of RevertMatchResult so the cascade path can
         // reuse the exact, tested behaviour on each downstream match without re-running the auth and
         // downstream-lock checks (the cascade walks deepest-first, so each step's downstream is already
         // reopened by the time it runs).
-        private async Task RevertMatchResultCore(MatchEntity match, MatchEntity? nextMatch, MatchEntity? loserBracketMatch)
+        private async Task RevertMatchResultCore(MatchEntity match, MatchEntity? nextMatch, MatchEntity? loserBracketMatch, List<MatchEntity> reopened)
         {
             // 1. Revert downstream advancement / stats, reusing the same primitives as the edit
             //    path. Solo league/group/Swiss stats are derived from the Match table, so they are
@@ -3324,45 +3290,30 @@ namespace GameHubz.Logic.Services
 
             if (reSyncSoloStats)
             {
-                // Serialised per tournament, same as the apply path — the resync reads every other
-                // completed match in scope, so it must not race a concurrent finalise.
-                await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(match.TournamentId);
-                try
-                {
-                    await ResyncSoloLeagueStatistics(match);
+                await ResyncSoloLeagueStatistics(match);
 
-                    // League and Swiss publish a tournament winner once every match is played;
-                    // deleting a result means the competition is no longer fully played, so roll
-                    // the published winner / Completed status back. (A group stage only seeds the
-                    // knockout — it never completes the tournament — so there is nothing to undo.)
-                    if (match.TournamentStage?.Type == StageType.League || match.TournamentStage?.Type == StageType.Swiss)
+                // League and Swiss publish a tournament winner once every match is played;
+                // deleting a result means the competition is no longer fully played, so roll
+                // the published winner / Completed status back. (A group stage only seeds the
+                // knockout — it never completes the tournament — so there is nothing to undo.)
+                if (match.TournamentStage?.Type == StageType.League || match.TournamentStage?.Type == StageType.Swiss)
+                {
+                    var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(match.TournamentId);
+                    if (tournament.Status == TournamentStatus.Completed)
                     {
-                        var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(match.TournamentId);
-                        if (tournament.Status == TournamentStatus.Completed)
-                        {
-                            tournament.Status = TournamentStatus.InProgress;
-                            // Reverted out of a finish: the tournament has no ending any more, and its evidence goes
-                            // back to being live material.
-                            tournament.EndedOn = null;
-                            tournament.WinnerUserId = null;
-                            tournament.WinnerTeamId = null;
-                            await this.AppUnitOfWork.TournamentRepository.UpdateEntity(tournament, this.UserContextReader);
-                        }
+                        tournament.Status = TournamentStatus.InProgress;
+                        // Reverted out of a finish: the tournament has no ending any more, and its evidence goes
+                        // back to being live material.
+                        tournament.EndedOn = null;
+                        tournament.WinnerUserId = null;
+                        tournament.WinnerTeamId = null;
+                        await this.AppUnitOfWork.TournamentRepository.UpdateEntity(tournament, this.UserContextReader);
                     }
-
-                    await this.SaveAsync();
-                }
-                finally
-                {
-                    await this.AppUnitOfWork.TournamentRepository.ReleaseAdvancementLock(match.TournamentId);
                 }
             }
-            else
-            {
-                await this.SaveAsync();
-            }
 
-            await InvalidateMatchCachesAsync(match);
+            await this.SaveAsync();
+            reopened.Add(match);
         }
 
         /// <summary>
@@ -3467,16 +3418,16 @@ namespace GameHubz.Logic.Services
 
                 if (parentTeamMatch.NextTeamMatchId.HasValue)
                 {
-                    var nextTeamMatch = await this.AppUnitOfWork.TeamMatchRepository.ShallowGetByIdOrThrowIfNull(parentTeamMatch.NextTeamMatchId.Value);
-                    if (nextTeamMatch.Status != TeamMatchStatus.Pending)
+                    var nextTeamMatch = await this.AppUnitOfWork.TeamMatchRepository.GetByIdWithSubMatches(parentTeamMatch.NextTeamMatchId.Value);
+                    if (nextTeamMatch == null || !IsOpenTeamMatch(nextTeamMatch))
                         return string.Format(this.LocalizationService["BusinessRule.LockNextRoundProgressed"], verb);
                 }
 
                 if (parentTeamMatch.NextTeamMatchLoserBracketId.HasValue)
                 {
                     // Single-elim → third-place play-off; double-elim → the LB match the loser dropped into.
-                    var loserBracketTeamMatch = await this.AppUnitOfWork.TeamMatchRepository.ShallowGetByIdOrThrowIfNull(parentTeamMatch.NextTeamMatchLoserBracketId.Value);
-                    if (loserBracketTeamMatch.Status != TeamMatchStatus.Pending)
+                    var loserBracketTeamMatch = await this.AppUnitOfWork.TeamMatchRepository.GetByIdWithSubMatches(parentTeamMatch.NextTeamMatchLoserBracketId.Value);
+                    if (loserBracketTeamMatch == null || !IsOpenTeamMatch(loserBracketTeamMatch))
                         return string.Format(this.LocalizationService["BusinessRule.LockLoserFeedProgressed"], verb);
                 }
 
@@ -3487,10 +3438,10 @@ namespace GameHubz.Logic.Services
             // (no Live/Completed/NoShow yet), so reverting is still safe. The downstream advancement
             // step clears the participant from the next match and resets it to Pending so the new
             // matchup can be re-scheduled.
-            if (nextMatch != null && !IsDownstreamUnplayed(nextMatch.Status))
+            if (nextMatch != null && !IsOpenMatch(nextMatch))
                 return string.Format(this.LocalizationService["BusinessRule.LockNextRoundProgressed"], verb);
 
-            if (loserBracketMatch != null && !IsDownstreamUnplayed(loserBracketMatch.Status))
+            if (loserBracketMatch != null && !IsOpenMatch(loserBracketMatch))
             {
                 // Single-elim → third-place play-off. DE → the Losers Bracket match that received this
                 // WB match's loser. Same lock applies in both cases.
@@ -3504,32 +3455,26 @@ namespace GameHubz.Logic.Services
             return null;
         }
 
-        // Downstream is "unplayed" (and therefore safe to reopen) when its status is Pending or
-        // Scheduled — i.e. it hasn't reached Live / Completed / NoShow yet.
-        private static bool IsDownstreamUnplayed(MatchStatus status)
-            => status == MatchStatus.Pending || status == MatchStatus.Scheduled;
+        private static bool IsOpenCard(MatchStructureDto card)
+            => card.Status is MatchStatus.Pending or MatchStatus.Scheduled
+               && card.TeamGamesDecided.GetValueOrDefault() == 0
+               && card.Home?.Score == null && card.Away?.Score == null && card.Games?.Count is not > 0
+               && !card.ProposedByUserId.HasValue && !card.ProposedHomeScore.HasValue
+               && !card.ProposedAwayScore.HasValue && card.ProposedGames?.Count is not > 0;
 
-        // True when re-scoring a completed solo elimination match keeps the same winning side, so the
-        // bracket below it is unaffected and the edit can be applied in place. A draw is never
-        // "unchanged" (and isn't a valid elimination result anyway).
-        private static bool WinnerSideUnchanged(MatchEntity match, int homeScore, int awayScore)
-        {
-            if (!match.WinnerParticipantId.HasValue) return false;
-            if (homeScore == awayScore) return false;
-            var newWinner = homeScore > awayScore ? match.HomeParticipantId : match.AwayParticipantId;
-            return newWinner.HasValue && newWinner.Value == match.WinnerParticipantId.Value;
-        }
+        private static Guid? SeriesWinner(MatchEntity match, SubmittedSeries series)
+            => series.HomeScore == series.AwayScore ? null
+                : series.HomeScore > series.AwayScore ? match.HomeParticipantId : match.AwayParticipantId;
 
-        // Applies a same-winner score correction without touching the bracket: only the score line and
-        // any stale proposal are updated; the winner (and everything that advanced from it) is left as-is.
+        // Correct only this game when the same participant or team advances.
         private async Task UpdateScoreInPlaceAsync(MatchEntity match, SubmittedSeries series)
         {
             ApplySeriesToMatch(match, series);
+            match.WinnerParticipantId = SeriesWinner(match, series);
             match.ScheduledStartTime ??= DateTime.UtcNow;
             ClearProposal(match);
             await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
             await this.SaveAsync();
-            await InvalidateMatchCachesAsync(match);
         }
 
         private static IEnumerable<Guid> DownstreamIds(MatchEntity m)
@@ -3557,8 +3502,16 @@ namespace GameHubz.Logic.Services
             {
                 var id = queue.Dequeue();
                 if (collected.ContainsKey(id)) continue;
-                if (!byId.TryGetValue(id, out var m)) continue;
-                if (m.Status != MatchStatus.Completed) continue;
+                if (!byId.TryGetValue(id, out var m))
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
+                if (m.Status != MatchStatus.Completed)
+                {
+                    // A cascade only reopens completed results. Never drop a participant
+                    // from a parked series, a live match or a pending report.
+                    if (!IsOpenMatch(m))
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
+                    continue;
+                }
                 collected[id] = m;
                 foreach (var d in DownstreamIds(m)) queue.Enqueue(d);
             }
@@ -3588,7 +3541,7 @@ namespace GameHubz.Logic.Services
         // then be deleted or re-finalised. Each step reuses the proven single-match revert core; because
         // we go deepest-first, each match's own downstream is already reopened when its turn comes, so no
         // downstream-lock is violated.
-        private async Task CascadeRevertDownstream(MatchEntity match)
+        private async Task CascadeRevertDownstream(MatchEntity match, List<MatchEntity> reopened)
         {
             var chain = await ComputeDownstreamCompletedChain(match.TournamentId, match.Id!.Value);
             foreach (var snapshot in chain)
@@ -3597,7 +3550,7 @@ namespace GameHubz.Logic.Services
                 var dm = await this.AppUnitOfWork.MatchRepository.GetWithStage(snapshot.Id!.Value);
                 if (dm == null || dm.Status != MatchStatus.Completed) continue;
                 var (dnext, dlb) = await LoadDownstreamRefsAsync(dm);
-                await RevertMatchResultCore(dm, dnext, dlb);
+                await RevertMatchResultCore(dm, dnext, dlb, reopened);
 
                 // RevertMatchResultCore attaches everything it saved (UpdateEntity sets state Modified),
                 // and a downstream match can be another match's next/loser link, so drop the tracked
@@ -3678,35 +3631,17 @@ namespace GameHubz.Logic.Services
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.OpponentMustApprove"]);
             }
 
-            MatchEntity? nextMatch = null;
-            if (match.NextMatchId.HasValue)
-                nextMatch = match.NextMatch ?? await this.AppUnitOfWork.MatchRepository.GetByIdOrThrowIfNull(match.NextMatchId.Value);
-
-            MatchEntity? loserBracketMatch = null;
-            if (match.NextMatchLoserBracketId.HasValue)
-                loserBracketMatch = match.NextMatchLoserBracket ?? await this.AppUnitOfWork.MatchRepository.GetByIdOrThrowIfNull(match.NextMatchLoserBracketId.Value);
-
             var approvalCtx = await GetWritableResultContext(match.TournamentId);
 
             var series = ResolveProposedSeries(match, approvalCtx, this.LocalizationService);
             int homeScore = series.HomeScore;
             int awayScore = series.AwayScore;
-            var proposerId = match.ProposedByUserId!.Value;
-
-            // Approving a proposal made over a no-show (double-walkover) team game must reopen a
-            // parent team match the void already closed — mirrors UpdateMatchResult.
-            await ReopenVoidedTeamParentForRereportAsync(match, nextMatch, loserBracketMatch);
-
-            // A confirmed but level knockout series is still undecided — park it for the tiebreak
-            // exactly as the direct-report path does, rather than completing it without a winner.
-            if (IsPendingSoloTieBreak(match, series))
+            await CommitResultAsync(match, series);
+            if (match.Status == MatchStatus.TieBreakRequired)
             {
-                await SaveSoloTieBreakPendingAsync(match, series);
                 await BumpMatchBadgesAsync(match);
                 return;
             }
-
-            await FinalizeMatchResult(match, nextMatch, loserBracketMatch, series, match.TournamentId);
 
             // Discord-only announcement of the confirmed result (participants already have badges/pushes).
             await this.matchNotifier.MatchApproved(match, homeScore, awayScore);
@@ -3970,9 +3905,7 @@ namespace GameHubz.Logic.Services
             if (!await ClaimCheckInResolutionAsync(match)) return false;
 
             var series = BuildForfeitSeries(match, approvalCtx, homeWins);
-            var (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
-
-            await FinalizeMatchResult(match, nextMatch, loserBracketMatch, series, match.TournamentId);
+            await CommitResultAsync(match, series);
             return true;
         }
 
@@ -4582,13 +4515,8 @@ namespace GameHubz.Logic.Services
             MatchEntity match,
             MatchEntity? nextMatch,
             MatchEntity? loserBracketMatch,
-            SubmittedSeries series,
-            Guid tournamentId)
+            SubmittedSeries series)
         {
-            // Captured before the proposal fields are cleared below: a consumed proposal was part
-            // of the tournament managers' pending-approvals badge, so they need a push at the end.
-            bool hadProposal = match.ProposedByUserId != null;
-
             int homeScore = series.HomeScore;
             int awayScore = series.AwayScore;
 
@@ -4630,93 +4558,79 @@ namespace GameHubz.Logic.Services
             // 4. Update match entity
             await this.AppUnitOfWork.MatchRepository.UpdateEntity(match, this.UserContextReader);
 
-            // 5. Apply Rules & Advance — serialised per tournament. Round-completion checks and
-            // stage advancement (next Swiss round, play-in → knockout, groups → knockout) are
-            // check-then-act over many rows; without the lock, the last two results of a round
-            // landing concurrently could each see "round complete, nothing generated yet" and
-            // both generate. The result save happens inside the lock so the check below always
-            // sees every previously-finalised match.
-            await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(tournamentId);
-            try
+            if (match.TournamentStage?.Type == StageType.League || match.TournamentStage?.Type == StageType.GroupStage
+                || match.TournamentStage?.Type == StageType.Swiss)
             {
-                // The row this request loaded predates the lock; a bracket swap may have committed
-                // while it waited. Saving it would write the old pairing back.
-                await EnsureParticipantsUnchangedAsync(match);
-
-                if (match.TournamentStage?.Type == StageType.League || match.TournamentStage?.Type == StageType.GroupStage
-                    || match.TournamentStage?.Type == StageType.Swiss)
+                if (match.TeamMatchId.HasValue)
                 {
-                    if (match.TeamMatchId.HasValue)
+                    // Team sub-match: defer participant stats to team-match completion in ProcessTeamMatchResult
+                    await this.SaveAsync();
+                    await ProcessTeamMatchResult(match);
+                    await CheckAndUnlockNextRound(match.TournamentId, match.TournamentStageId!.Value, match.RoundNumber ?? 1);
+                }
+                else
+                {
+                    // Single source of truth: derive participant stats from the Match table.
+                    // Replaces the increment/revert pattern, which drifted under concurrent updates
+                    // or any path that applied/reverted inconsistently. Idempotent by construction.
+                    await ResyncSoloLeagueStatistics(match);
+                    await this.SaveAsync();
+
+                    if (match.TournamentStage?.Type == StageType.GroupStage)
                     {
-                        // Team sub-match: defer participant stats to team-match completion in ProcessTeamMatchResult
-                        await this.SaveAsync();
-                        await ProcessTeamMatchResult(match);
+                        await CheckAndAdvanceGroupStage(match.TournamentId, match.TournamentStageId!.Value);
                         await CheckAndUnlockNextRound(match.TournamentId, match.TournamentStageId!.Value, match.RoundNumber ?? 1);
                     }
-                    else
+                    if (match.TournamentStage?.Type == StageType.League)
                     {
-                        // Single source of truth: derive participant stats from the Match table.
-                        // Replaces the increment/revert pattern, which drifted under concurrent updates
-                        // or any path that applied/reverted inconsistently. Idempotent by construction.
-                        await ResyncSoloLeagueStatistics(match);
-                        await this.SaveAsync();
-
-                        if (match.TournamentStage?.Type == StageType.GroupStage)
-                        {
-                            await CheckAndAdvanceGroupStage(match.TournamentId, match.TournamentStageId!.Value);
-                            await CheckAndUnlockNextRound(match.TournamentId, match.TournamentStageId!.Value, match.RoundNumber ?? 1);
-                        }
-                        if (match.TournamentStage?.Type == StageType.League)
-                        {
-                            await CheckAndCompleteLeague(match.TournamentId);
-                            await CheckAndUnlockNextRound(match.TournamentId, match.TournamentStageId!.Value, match.RoundNumber ?? 1);
-                        }
-                        if (match.TournamentStage?.Type == StageType.Swiss)
-                        {
-                            // Swiss rounds don't pre-exist, so there is no CheckAndUnlockNextRound here —
-                            // the next round is paired and opened by the advance itself.
-                            await CheckAndAdvanceSwissStage(match);
-                        }
+                        await CheckAndCompleteLeague(match.TournamentId);
+                        await CheckAndUnlockNextRound(match.TournamentId, match.TournamentStageId!.Value, match.RoundNumber ?? 1);
                     }
-                }
-                else if (IsElimination(match.TournamentStage?.Type))
-                {
-                    if (match.TeamMatchId.HasValue)
+                    if (match.TournamentStage?.Type == StageType.Swiss)
                     {
-                        // Persist the sub-match result before reading team match state
-                        await this.SaveAsync();
-                        await ProcessTeamMatchResult(match);
-                    }
-                    else
-                    {
-                        // Solo elimination
-                        if (winnerParticipientId == null)
-                            throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoDrawsInElimination"]);
-
-                        await AdvanceWinnerToNextMatch(match, winnerParticipientId.Value, winnerUserId, nextMatch);
-
-                        if (loserBracketMatch != null && loserParticipantId.HasValue)
-                            await AdvanceLoserToThirdPlace(match, loserParticipantId.Value, loserBracketMatch);
-
-                        await this.SaveAsync();
-
-                        // Swiss play-in: once the round is fully played, draw the knockout bracket
-                        // from the direct berths + play-in winners.
-                        if (match.TournamentStage?.Type == StageType.PlayIn)
-                            await CheckAndAdvancePlayInStage(match);
-
-                        // If this result placed a participant opposite a slot whose feeder was earlier
-                        // double-walkover'd, that participant now advances by walkover. No-op unless a
-                        // dead feeder exists. Runs last, on committed state (it clears the change tracker).
-                        await SettleForcedWalkovers(match.TournamentId);
+                        // Swiss rounds don't pre-exist, so there is no CheckAndUnlockNextRound here —
+                        // the next round is paired and opened by the advance itself.
+                        await CheckAndAdvanceSwissStage(match);
                     }
                 }
             }
-            finally
+            else if (IsElimination(match.TournamentStage?.Type))
             {
-                await this.AppUnitOfWork.TournamentRepository.ReleaseAdvancementLock(tournamentId);
-            }
+                if (match.TeamMatchId.HasValue)
+                {
+                    // Persist the sub-match result before reading team match state
+                    await this.SaveAsync();
+                    await ProcessTeamMatchResult(match);
+                }
+                else
+                {
+                    // Solo elimination
+                    if (winnerParticipientId == null)
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoDrawsInElimination"]);
 
+                    await AdvanceWinnerToNextMatch(match, winnerParticipientId.Value, winnerUserId, nextMatch);
+
+                    if (loserBracketMatch != null && loserParticipantId.HasValue)
+                        await AdvanceLoserToThirdPlace(match, loserParticipantId.Value, loserBracketMatch);
+
+                    await this.SaveAsync();
+
+                    // Swiss play-in: once the round is fully played, draw the knockout bracket
+                    // from the direct berths + play-in winners.
+                    if (match.TournamentStage?.Type == StageType.PlayIn)
+                        await CheckAndAdvancePlayInStage(match);
+
+                    // If this result placed a participant opposite a slot whose feeder was earlier
+                    // double-walkover'd, that participant now advances by walkover. No-op unless a
+                    // dead feeder exists. Runs last, on committed state (it clears the change tracker).
+                    await SettleForcedWalkovers(match.TournamentId);
+                }
+            }
+        }
+
+        private async Task PublishFinalResultAsync(MatchEntity match, bool hadProposal)
+        {
+            var tournamentId = match.TournamentId;
             // Include the actual players even if they are no longer on the current roster.
             var affectedUserIds = new HashSet<Guid>();
             if (match.HomeUserId.HasValue) affectedUserIds.Add(match.HomeUserId.Value);
@@ -5106,39 +5020,8 @@ namespace GameHubz.Logic.Services
             if (approvalCtx?.CanModifyResults != true || approvalCtx.RequireResultApproval)
                 return false;
 
-            if (match.TeamMatchId.HasValue)
-            {
-                // Team sub-matches don't carry the Next* links; the downstream links live on the parent
-                // team match (next round + third-place play-off). Mirror the lock from UpdateMatchResult.
-                var parentTeamMatch = await this.AppUnitOfWork.TeamMatchRepository.ShallowGetByIdOrThrowIfNull(match.TeamMatchId.Value);
-
-                if (parentTeamMatch.NextTeamMatchId.HasValue)
-                {
-                    var nextTeamMatch = await this.AppUnitOfWork.TeamMatchRepository.ShallowGetByIdOrThrowIfNull(parentTeamMatch.NextTeamMatchId.Value);
-                    if (nextTeamMatch.Status != TeamMatchStatus.Pending)
-                        return false;
-                }
-
-                if (parentTeamMatch.NextTeamMatchLoserBracketId.HasValue)
-                {
-                    var thirdPlaceTeamMatch = await this.AppUnitOfWork.TeamMatchRepository.ShallowGetByIdOrThrowIfNull(parentTeamMatch.NextTeamMatchLoserBracketId.Value);
-                    if (thirdPlaceTeamMatch.Status != TeamMatchStatus.Pending)
-                        return false;
-                }
-
-                return true;
-            }
-
-            if (!match.NextMatchId.HasValue)
-                return true;
-
-            var nextMatch = await this.AppUnitOfWork.MatchRepository.GetByIdOrThrowIfNull(match.NextMatchId.Value);
-
-            return nextMatch.Status == MatchStatus.Pending &&
-                   nextMatch.HomeParticipantId == null &&
-                   nextMatch.AwayParticipantId == null &&
-                   nextMatch.HomeUserScore == null &&
-                   nextMatch.AwayUserScore == null;
+            var (next, loser) = await LoadDownstreamRefsAsync(match);
+            return await GetDownstreamLockReasonAsync(match, next, loser, forEdit: false) == null;
         }
 
         #endregion 3. Result Processing & Updates
@@ -5357,6 +5240,9 @@ namespace GameHubz.Logic.Services
 
         private async Task RevertEliminationResult(MatchEntity match, MatchEntity? nextMatch, MatchEntity? loserBracketMatch)
         {
+            if ((nextMatch != null && !IsOpenMatch(nextMatch)) || (loserBracketMatch != null && !IsOpenMatch(loserBracketMatch)))
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
+
             // DE Grand Final with a reset child: reverting the GF removes the reset final entirely
             // (it only exists because the LB champion won this match). The caller's downstream lock
             // already refuses this when the reset has progressed, so here the reset is still Pending.
@@ -5533,6 +5419,8 @@ namespace GameHubz.Logic.Services
                 var resetMatch = await this.AppUnitOfWork.TeamMatchRepository.GetByIdWithSubMatches(teamMatch.NextTeamMatchId.Value);
                 if (resetMatch != null && resetMatch.IsGrandFinalReset)
                 {
+                    if (!IsOpenTeamMatch(resetMatch))
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
                     await EnsureNoEvidenceBeforeDeleteAsync(resetMatch.SubMatches.Select(sm => sm.Id!.Value).ToList());
                     foreach (var sm in resetMatch.SubMatches)
                         await this.AppUnitOfWork.MatchRepository.HardDeleteEntity(sm);
@@ -5548,6 +5436,8 @@ namespace GameHubz.Logic.Services
                 var nextTeamMatch = await this.AppUnitOfWork.TeamMatchRepository.GetByIdWithSubMatches(teamMatch.NextTeamMatchId.Value);
                 if (nextTeamMatch != null)
                 {
+                    if (!IsOpenTeamMatch(nextTeamMatch))
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
                     bool isHomeSlot = teamMatch.NextTeamMatchHomeAwaySlot.HasValue
                         ? teamMatch.NextTeamMatchHomeAwaySlot.Value == 0
                         : (teamMatch.MatchOrder % 2) == 0;
@@ -5560,12 +5450,6 @@ namespace GameHubz.Logic.Services
                     foreach (var sm in nextTeamMatch.SubMatches)
                     {
                         await this.AppUnitOfWork.MatchRepository.HardDeleteEntity(sm);
-                    }
-
-                    if (nextTeamMatch.Status == TeamMatchStatus.Completed)
-                    {
-                        nextTeamMatch.WinnerTeamParticipantId = null;
-                        nextTeamMatch.Status = TeamMatchStatus.Pending;
                     }
 
                     await this.AppUnitOfWork.TeamMatchRepository.UpdateEntity(nextTeamMatch, this.UserContextReader);
@@ -5583,6 +5467,8 @@ namespace GameHubz.Logic.Services
                 var loserBracketMatch = await this.AppUnitOfWork.TeamMatchRepository.GetByIdWithSubMatches(teamMatch.NextTeamMatchLoserBracketId.Value);
                 if (loserBracketMatch != null && loserId.HasValue)
                 {
+                    if (!IsOpenTeamMatch(loserBracketMatch))
+                        throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
                     bool loserIsHomeSlot = teamMatch.NextTeamMatchLoserBracketHomeAwaySlot.HasValue
                         ? teamMatch.NextTeamMatchLoserBracketHomeAwaySlot.Value == 0
                         : (teamMatch.MatchOrder % 2) == 0;
@@ -5594,12 +5480,6 @@ namespace GameHubz.Logic.Services
                     await EnsureNoEvidenceBeforeDeleteAsync(loserBracketMatch.SubMatches.Select(sm => sm.Id!.Value).ToList());
                     foreach (var sm in loserBracketMatch.SubMatches)
                         await this.AppUnitOfWork.MatchRepository.HardDeleteEntity(sm);
-
-                    if (loserBracketMatch.Status == TeamMatchStatus.Completed)
-                    {
-                        loserBracketMatch.WinnerTeamParticipantId = null;
-                        loserBracketMatch.Status = TeamMatchStatus.Pending;
-                    }
 
                     await this.AppUnitOfWork.TeamMatchRepository.UpdateEntity(loserBracketMatch, this.UserContextReader);
                 }
@@ -6275,14 +6155,25 @@ namespace GameHubz.Logic.Services
             }
         }
 
-        private async Task ProcessTeamMatchResultInner(MatchEntity completedSubMatch, TeamMatchEntity teamMatch)
+        private async Task<bool> TeamWinnerUnchangedAsync(MatchEntity match, SubmittedSeries series)
+        {
+            // Evaluate the proposed score on a detached snapshot using the same rules as advancement.
+            var parent = await this.AppUnitOfWork.TeamMatchRepository.GetByIdWithSubMatches(match.TeamMatchId!.Value);
+            if (parent == null || parent.Status != TeamMatchStatus.Completed || !parent.WinnerTeamParticipantId.HasValue)
+                return false;
+
+            var game = parent.SubMatches.SingleOrDefault(m => m.Id == match.Id);
+            if (game == null) return false;
+            ApplySeriesToMatch(game, series);
+            game.WinnerParticipantId = SeriesWinner(game, series);
+            var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(parent.TournamentId);
+            return EvaluateTeamResult(parent, tournament.TeamWinCondition).Winner == parent.WinnerTeamParticipantId;
+        }
+
+        private static (Guid? Winner, int HomeGoals, int AwayGoals, bool NothingPlayed) EvaluateTeamResult(
+            TeamMatchEntity teamMatch, TeamWinCondition condition)
         {
             var subMatches = teamMatch.SubMatches;
-
-            var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(teamMatch.TournamentId);
-            var stageType = completedSubMatch.TournamentStage?.Type;
-            bool isLeagueOrGroup = stageType == StageType.League || stageType == StageType.GroupStage;
-
             // Count wins per team and aggregate scores. NoShow (double-walkover) games carry no
             // winner and null scores, so they contribute nothing here by construction.
             int homeWins = 0, awayWins = 0;
@@ -6309,7 +6200,7 @@ namespace GameHubz.Logic.Services
 
             Guid? winnerTeamParticipantId = null;
 
-            if (tournament.TeamWinCondition == TeamWinCondition.AggregateScore)
+            if (condition == TeamWinCondition.AggregateScore)
             {
                 // Primary: aggregate score, tiebreaker: match wins
                 if (homeTotalScore != awayTotalScore)
@@ -6335,7 +6226,16 @@ namespace GameHubz.Logic.Services
                         : teamMatch.AwayTeamParticipantId;
                 }
             }
+            return (winnerTeamParticipantId, homeTotalScore, awayTotalScore, nothingPlayed);
+        }
 
+        private async Task ProcessTeamMatchResultInner(MatchEntity completedSubMatch, TeamMatchEntity teamMatch)
+        {
+            var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(teamMatch.TournamentId);
+            var stageType = completedSubMatch.TournamentStage?.Type;
+            bool isLeagueOrGroup = stageType == StageType.League || stageType == StageType.GroupStage;
+            var (winnerTeamParticipantId, homeTotalScore, awayTotalScore, nothingPlayed) =
+                EvaluateTeamResult(teamMatch, tournament.TeamWinCondition);
             // League/Group: draws are allowed, never TieBreakRequired
             if (isLeagueOrGroup)
             {
@@ -7849,9 +7749,9 @@ namespace GameHubz.Logic.Services
 
                 // "Pending" here is the broader sense — anything not yet Live/Completed/NoShow,
                 // which covers both Pending (no participants assigned) and Scheduled (participants
-                // agreed on a time but haven't played). See IsDownstreamUnplayed / the server gate.
+                // agreed on a time but haven't played). Recorded games and proposals block the revert.
                 bool isNextMatchPending = !m.NextMatchId.HasValue ||
-                    (matchById.TryGetValue(m.NextMatchId.Value, out var nextMatch) && IsDownstreamUnplayed(nextMatch.Status));
+                    (matchById.TryGetValue(m.NextMatchId.Value, out var nextMatch) && IsOpenMatch(nextMatch));
 
                 // Loser-side downstream lock — third-place play-off for single-elim, LB drop
                 // for DE. Mirrors the server-side guard in UpdateMatchResult so the UI doesn't
@@ -7860,7 +7760,7 @@ namespace GameHubz.Logic.Services
                 // means the lookup just couldn't see it — treat as pending (cross-stage).
                 bool isLoserBracketPending = !m.NextMatchLoserBracketId.HasValue
                     || !matchById.TryGetValue(m.NextMatchLoserBracketId.Value, out var lbMatch)
-                    || IsDownstreamUnplayed(lbMatch.Status);
+                    || IsOpenMatch(lbMatch);
 
                 canRevert = isNextMatchPending && isLoserBracketPending && (isPrivileged || isParticipant);
             }
@@ -7977,9 +7877,9 @@ namespace GameHubz.Logic.Services
                     // Team matches link forward via NextTeamMatchId (next round) and
                     // NextTeamMatchLoserBracketId (third-place play-off) instead of NextMatchId.
                     bool nextPending = match.NextTeamMatchId == null ||
-                        (matchById.TryGetValue(match.NextTeamMatchId.Value, out var nextTm) && nextTm.Status == MatchStatus.Pending);
+                        (matchById.TryGetValue(match.NextTeamMatchId.Value, out var nextTm) && IsOpenCard(nextTm));
                     bool thirdPlacePending = match.NextTeamMatchLoserBracketId == null ||
-                        (matchById.TryGetValue(match.NextTeamMatchLoserBracketId.Value, out var thirdTm) && thirdTm.Status == MatchStatus.Pending);
+                        (matchById.TryGetValue(match.NextTeamMatchLoserBracketId.Value, out var thirdTm) && IsOpenCard(thirdTm));
                     downstreamPending = nextPending && thirdPlacePending;
                 }
                 else
@@ -7988,13 +7888,13 @@ namespace GameHubz.Logic.Services
                     // means players agreed on a time, not that the match was actually played, so the
                     // server (GetDownstreamLockReasonAsync) treats it the same and we mirror that here.
                     bool nextPending = match.NextMatchId == null ||
-                        (matchById.TryGetValue(match.NextMatchId.Value, out var nextM) && IsDownstreamUnplayed(nextM.Status));
+                        (matchById.TryGetValue(match.NextMatchId.Value, out var nextM) && IsOpenCard(nextM));
                     // Loser-side downstream — third-place play-off (single-elim) or LB drop (DE).
                     // A miss in matchById means the target is in another stage we couldn't see
                     // from this match's vantage; treat as pending and let the server enforce.
                     bool loserDownstreamPending = match.NextMatchLoserBracketId == null
                         || !matchById.TryGetValue(match.NextMatchLoserBracketId.Value, out var lbM)
-                        || IsDownstreamUnplayed(lbM.Status);
+                        || IsOpenCard(lbM);
                     downstreamPending = nextPending && loserDownstreamPending;
                 }
 
