@@ -176,6 +176,12 @@ namespace GameHubz.DataModels.Domain
         public Guid? AdminHelpRequestedByUserId { get; set; }
         public DateTime? AdminHelpRequestedOn { get; set; }
 
+        // Set when an organizer changed or deleted an earlier result and this match, already played, no
+        // longer belongs in the bracket. The row keeps its ID, result and players for the players'
+        // history; a new row takes its place in the bracket. The query filter hides annulled rows
+        // everywhere, so only the profile reads (which ignore filters) see them.
+        public DateTime? AnnulledOn { get; set; }
+
         // Explicit destination slot overrides. Default (null) preserves the legacy MatchOrder%2
         // pairing used by single-elimination. Double-elimination sets these because LB drop-in
         // edges don't follow the bracket-pair convention (e.g. a WB loser entering an LB match

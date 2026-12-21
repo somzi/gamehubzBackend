@@ -32,8 +32,10 @@ namespace GameHubz.Data.Repository
             int take,
             CancellationToken cancellationToken = default)
         {
+            // An annulled match is hidden by its filter, but its clips expire like any other.
             return this.BaseDbSet()
-                .Where(x => x.MediaType == EvidenceMediaType.Video)
+                .IgnoreQueryFilters()
+                .Where(x => !x.IsDeleted && x.MediaType == EvidenceMediaType.Video)
                 .Where(x =>
                     // Normal path: the tournament is over and the grace window has passed.
                     //
@@ -55,7 +57,8 @@ namespace GameHubz.Data.Repository
         public Task<List<MatchEvidenceEntity>> GetByTournament(Guid tournamentId, EvidenceMediaType mediaType)
         {
             return this.BaseDbSet()
-                .Where(x => x.MediaType == mediaType && x.Match!.TournamentId == tournamentId)
+                .IgnoreQueryFilters()
+                .Where(x => !x.IsDeleted && x.MediaType == mediaType && x.Match!.TournamentId == tournamentId)
                 .ToListAsync();
         }
 

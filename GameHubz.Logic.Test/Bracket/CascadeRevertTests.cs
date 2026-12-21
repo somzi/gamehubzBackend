@@ -61,7 +61,10 @@ namespace GameHubz.Logic.Test.Bracket
             Assert.That(revertedWb.Status, Is.EqualTo(MatchStatus.Scheduled), "WB match reopened");
             Assert.That(revertedWb.WinnerParticipantId, Is.Null, "WB winner cleared");
 
-            var revertedLb = harness.Match(lbId);
+            // The played LB match stays as annulled history; an open copy takes its place.
+            var reopenedLbId = revertedWb.NextMatchLoserBracketId!.Value;
+            Assert.That(reopenedLbId, Is.Not.EqualTo(lbId));
+            var revertedLb = harness.Match(reopenedLbId);
             Assert.That(revertedLb.Status, Is.Not.EqualTo(MatchStatus.Completed), "LB match reopened");
             Assert.That(revertedLb.WinnerParticipantId, Is.Null, "LB winner cleared");
         }
@@ -152,7 +155,8 @@ namespace GameHubz.Logic.Test.Bracket
             var edited = harness.Match(semi0Id);
             Assert.That(edited.WinnerParticipantId, Is.EqualTo(awayParticipant), "winner flipped to the away side");
 
-            var final = harness.Match(finalId);
+            Assert.That(edited.NextMatchId, Is.Not.EqualTo(finalId), "the played final stays as annulled history");
+            var final = harness.Match(edited.NextMatchId!.Value);
             Assert.That(final.Status, Is.Not.EqualTo(MatchStatus.Completed), "final reopened");
             bool newWinnerInFinal = final.HomeParticipantId == awayParticipant || final.AwayParticipantId == awayParticipant;
             Assert.That(newWinnerInFinal, Is.True, "new winner advanced into the final");

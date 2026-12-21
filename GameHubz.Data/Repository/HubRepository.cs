@@ -1,5 +1,6 @@
 using GameHubz.Data.Base;
 using GameHubz.Data.Context;
+using GameHubz.DataModels.Consts;
 using GameHubz.DataModels.Domain;
 using GameHubz.DataModels.Enums;
 using GameHubz.DataModels.Models;
@@ -201,6 +202,8 @@ namespace GameHubz.Data.Repository
                 .IgnoreQueryFilters()
                 .Where(m => !m.IsDeleted && m.Status == MatchStatus.Completed
                     && m.Tournament!.HubId == hubId && !m.Tournament.IsDeleted);
+            if (!AnnulledMatchRules.CountInStatistics)
+                completed = completed.Where(m => m.AnnulledOn == null);
 
             // Team sub-matches carry the player directly (HomeUserId/AwayUserId); solo matches
             // resolve through the participant. No winner = draw.

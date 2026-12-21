@@ -57,7 +57,9 @@ namespace GameHubz.Api.BackgroundTasks
 
             var live = await context.Set<MatchStreamEntity>()
                 .AsNoTracking()
-                .Where(s => s.Source == MatchStreamSource.AppBroadcast && s.Status == MatchStreamStatus.Live)
+                // A stream can outlive its match in the bracket (annulled by a cascade); it still has to end.
+                .IgnoreQueryFilters()
+                .Where(s => !s.IsDeleted && s.Source == MatchStreamSource.AppBroadcast && s.Status == MatchStreamStatus.Live)
                 .OrderBy(s => s.LastHeartbeatOn)
                 .Take(MaxStreamsPerSweep)
                 .Select(s => new

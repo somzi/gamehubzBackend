@@ -37,6 +37,16 @@
             Guid proposedByUserId,
             DateTime resolvedOn);
 
+        /// <summary>An unsaved copy of the row's own columns under a new ID, without its related rows.</summary>
+        MatchEntity CopyRow(MatchEntity match);
+
+        /// <summary>
+        /// Takes a played match out of the bracket without touching its result: every match that fed it
+        /// is pointed at the (already saved) replacement, and the row stays as annulled history of the
+        /// two players.
+        /// </summary>
+        Task Annul(Guid matchId, Guid replacementId, Guid? homeUserId, Guid? awayUserId, DateTime annulledOn);
+
         /// <summary>
         /// Whether the spot has any match that was played, reported or administratively closed.
         /// </summary>

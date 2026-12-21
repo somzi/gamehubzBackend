@@ -3578,7 +3578,8 @@ namespace GameHubz.Logic.Services
         // Reverts every already-played match downstream of the target (deepest-first) so the target can
         // then be deleted or re-finalised. Each step reuses the proven single-match revert core; because
         // we go deepest-first, each match's own downstream is already reopened when its turn comes, so no
-        // downstream-lock is violated.
+        // downstream-lock is violated. The matches themselves really were played: each one stays, with its
+        // ID, result and players, as annulled history, and an open copy of it goes back into the bracket.
         private async Task CascadeRevertDownstream(MatchEntity match, List<MatchEntity> reopened)
         {
             var chain = await ComputeDownstreamCompletedChain(match.TournamentId, match.Id!.Value);
@@ -3587,6 +3588,15 @@ namespace GameHubz.Logic.Services
                 // Reload fresh (reads are no-tracking) and skip anything a prior step already reopened.
                 var dm = await this.AppUnitOfWork.MatchRepository.GetWithStage(snapshot.Id!.Value);
                 if (dm == null || dm.Status != MatchStatus.Completed) continue;
+                if (IsPlayedByTwoSides(dm))
+                {
+                    var replacementId = await KeepAsAnnulledAsync(dm);
+                    // The players' own caches: the played match is the one on their profiles.
+                    reopened.Add(dm);
+                    dm = await this.AppUnitOfWork.MatchRepository.GetWithStage(replacementId)
+                        ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchNotFound"]);
+                }
+
                 var (dnext, dlb) = await LoadDownstreamRefsAsync(dm);
                 await RevertMatchResultCore(dm, dnext, dlb, reopened);
 
@@ -3597,6 +3607,32 @@ namespace GameHubz.Logic.Services
                 // post-cascade reload of the target.
                 this.AppUnitOfWork.MatchRepository.DetachAll();
             }
+        }
+
+        // A bye or a double no-show has no result to keep; it just reopens in place.
+        private static bool IsPlayedByTwoSides(MatchEntity match)
+            => match.HomeParticipantId.HasValue && match.AwayParticipantId.HasValue
+                && (match.WinnerParticipantId.HasValue || match.HasRecordedPlay);
+
+        // Chat, evidence, verified recordings and streams belong to the played match and stay on it.
+        private async Task<Guid> KeepAsAnnulledAsync(MatchEntity played)
+        {
+            var replacement = this.AppUnitOfWork.MatchRepository.CopyRow(played);
+            replacement.AdminHelpRequested = false;
+            replacement.AdminHelpRequestedByUserId = null;
+            replacement.AdminHelpRequestedOn = null;
+            await this.AppUnitOfWork.MatchRepository.AddEntity(replacement, this.UserContextReader);
+            await this.SaveAsync();
+
+            await this.AppUnitOfWork.MatchRepository.Annul(
+                played.Id!.Value,
+                replacement.Id!.Value,
+                played.HomeUserId ?? played.HomeParticipant?.UserId,
+                played.AwayUserId ?? played.AwayParticipant?.UserId,
+                DateTime.UtcNow);
+            this.AppUnitOfWork.MatchRepository.DetachAll();
+
+            return replacement.Id.Value;
         }
 
         private async Task<(MatchEntity? nextMatch, MatchEntity? loserBracketMatch)> LoadDownstreamRefsAsync(MatchEntity match)

@@ -374,7 +374,7 @@ namespace GameHubz.Data.Context
                 .HasForeignKey(x => x.UserId)
                 .HasPrincipalKey(x => x.Id);
 
-            modelBuilder.Entity<MatchEntity>().ToTable("Match").HasQueryFilter(x => x.IsDeleted == false);
+            modelBuilder.Entity<MatchEntity>().ToTable("Match").HasQueryFilter(x => x.IsDeleted == false && x.AnnulledOn == null);
 
             modelBuilder.Entity<MatchEntity>().ToTable("Match")
                 .HasOne(x => x.AwayParticipant)
@@ -474,7 +474,7 @@ namespace GameHubz.Data.Context
                 .HasForeignKey(x => x.UserId)
                 .HasPrincipalKey(x => x.Id);
 
-            modelBuilder.Entity<MatchEntity>().ToTable("Match").HasQueryFilter(x => x.IsDeleted == false);
+            modelBuilder.Entity<MatchEntity>().ToTable("Match").HasQueryFilter(x => x.IsDeleted == false && x.AnnulledOn == null);
 
             modelBuilder.Entity<MatchEntity>().ToTable("Match")
                 .HasOne(x => x.TournamentStage)
@@ -638,7 +638,7 @@ namespace GameHubz.Data.Context
                 .HasForeignKey(x => x.MatchId)
                 .HasPrincipalKey(x => x.Id);
 
-            modelBuilder.Entity<MatchEntity>().ToTable("Match").HasQueryFilter(x => x.IsDeleted == false);
+            modelBuilder.Entity<MatchEntity>().ToTable("Match").HasQueryFilter(x => x.IsDeleted == false && x.AnnulledOn == null);
 
             modelBuilder.Entity<MatchEntity>().ToTable("Match")
                 .HasMany(x => x.MatchEvidences)
@@ -673,7 +673,7 @@ namespace GameHubz.Data.Context
                 .HasPrincipalKey(x => x.Id)
                 .OnDelete(DeleteBehavior.Cascade);
 
-            modelBuilder.Entity<MatchEntity>().ToTable("Match").HasQueryFilter(x => x.IsDeleted == false);
+            modelBuilder.Entity<MatchEntity>().ToTable("Match").HasQueryFilter(x => x.IsDeleted == false && x.AnnulledOn == null);
 
             modelBuilder.Entity<MatchEntity>().ToTable("Match")
                 .HasMany(x => x.MatchChats)

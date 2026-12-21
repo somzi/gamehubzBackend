@@ -489,6 +489,14 @@ namespace GameHubz.Data.Repository
                   m.TournamentStage.Type != StageType.DoubleEliminationWinnersBracket &&
                   m.TournamentStage.Type != StageType.DoubleEliminationLosersBracket)));
 
+        // The one place that applies AnnulledMatchRules to the profile numbers.
+        private static IQueryable<MatchEntity> Counted(IQueryable<MatchEntity> matches)
+            => AnnulledMatchRules.CountInStatistics ? matches : matches.Where(m => m.AnnulledOn == null);
+
+        private async Task<IQueryable<MatchEntity>> GetCountedMatchesByUserId(Guid userId)
+            => Counted(await GetCompletedMatchesByUserId(userId));
+
+        // History lists annulled matches as well; every number goes through GetCountedMatchesByUserId.
         private async Task<IQueryable<MatchEntity>> GetCompletedMatchesByUserId(Guid userId)
         {
             // Resolve the participant rows first, as in the badge query. Keeping the
@@ -527,6 +535,7 @@ namespace GameHubz.Data.Repository
                 .Select(m => new MatchListItemDto
                 {
                     MatchId = m.Id!.Value,
+                    IsAnnulled = m.AnnulledOn != null,
                     HubName = m.Tournament!.Hub != null && !m.Tournament.Hub.IsDeleted ? m.Tournament.Hub.Name : string.Empty,
                     TournamentName = m.Tournament!.Name,
                     ScheduledTime = m.ScheduledStartTime,
@@ -566,7 +575,7 @@ namespace GameHubz.Data.Repository
 
         public async Task<List<PerformanceDto>> GetPerformanceByUserId(Guid userId)
         {
-            var matches = await GetCompletedMatchesByUserId(userId);
+            var matches = await GetCountedMatchesByUserId(userId);
             return await NewestFirst(matches)
                 .Take(10)
                 .Select(m => new PerformanceDto
@@ -582,7 +591,7 @@ namespace GameHubz.Data.Repository
         public async Task<List<PerformanceV2Dto>> GetPerformanceByUserIdV2(Guid userId)
         {
             // Keep the ten most recent outcomes in newest-first order.
-            var matches = await GetCompletedMatchesByUserId(userId);
+            var matches = await GetCountedMatchesByUserId(userId);
             var recent = await NewestFirst(matches)
                 .Take(10)
                 .Select(m => new PerformanceV2Dto
@@ -605,7 +614,7 @@ namespace GameHubz.Data.Repository
         // one list, so the streak costs no second scan of the user's matches.
         public async Task<List<string>> GetOutcomesByUserId(Guid userId)
         {
-            var matches = await GetCompletedMatchesByUserId(userId);
+            var matches = await GetCountedMatchesByUserId(userId);
             return await NewestFirst(matches)
                 .Select(m => m.WinnerParticipantId == null
                     ? "D"
@@ -643,7 +652,7 @@ namespace GameHubz.Data.Repository
                         || (m.HomeUserId != null && m.AwayUserId != null
                             && ((m.HomeUserId == userId && m.AwayUserId == opponentId)
                                 || (m.HomeUserId == opponentId && m.AwayUserId == userId)))));
-            var rows = await NewestFirst(meetings)
+            var rows = await NewestFirst(Counted(meetings))
                 .Select(m => new
                 {
                     m.WinnerParticipantId,
@@ -696,7 +705,7 @@ namespace GameHubz.Data.Repository
 
         public async Task<PlayerStatsDto> GetStatsByUserId(Guid userId)
         {
-            var matches = await GetCompletedMatchesByUserId(userId);
+            var matches = await GetCountedMatchesByUserId(userId);
             var stats = await matches
             .GroupBy(_ => 1)
             .Select(g => new PlayerStatsDto
@@ -1160,6 +1169,33 @@ namespace GameHubz.Data.Repository
                     .SetProperty(m => m.AwayUserId, awayUserId));
 
             return updated == 1;
+        }
+
+        public MatchEntity CopyRow(MatchEntity match)
+        {
+            var copy = (MatchEntity)this.ContextBase.Entry(match).CurrentValues.ToObject();
+            copy.Id = Guid.NewGuid();
+            return copy;
+        }
+
+        public async Task Annul(Guid matchId, Guid replacementId, Guid? homeUserId, Guid? awayUserId, DateTime annulledOn)
+        {
+            // Whatever led to the played match now leads to its replacement.
+            await this.BaseDbSet()
+                .Where(m => m.NextMatchId == matchId)
+                .ExecuteUpdateAsync(s => s.SetProperty(m => m.NextMatchId, replacementId));
+            await this.BaseDbSet()
+                .Where(m => m.NextMatchLoserBracketId == matchId)
+                .ExecuteUpdateAsync(s => s.SetProperty(m => m.NextMatchLoserBracketId, replacementId));
+
+            await this.BaseDbSet()
+                .Where(m => m.Id == matchId)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(m => m.AnnulledOn, annulledOn)
+                    .SetProperty(m => m.HomeUserId, homeUserId)
+                    .SetProperty(m => m.AwayUserId, awayUserId)
+                    .SetProperty(m => m.NextMatchId, (Guid?)null)
+                    .SetProperty(m => m.NextMatchLoserBracketId, (Guid?)null));
         }
 
         // Everything that would be left without its player if this spot were removed or handed over.

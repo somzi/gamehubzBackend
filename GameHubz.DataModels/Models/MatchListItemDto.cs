@@ -13,5 +13,8 @@
         public string? OpponentAvatarUrl { get; set; }
         public string? UserAvatarUrl { get; set; }
         public string? Username { get; set; }
+
+        /// <summary>Played, but later taken out of the bracket because an earlier result was corrected.</summary>
+        public bool IsAnnulled { get; set; }
     }
 }
