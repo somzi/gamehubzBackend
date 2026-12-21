@@ -244,10 +244,12 @@ namespace GameHubz.Data.Repository
         // 1,490 buffer hits. Keeping all four OR operands on Match's own columns reads 134 and
         // probes none, at 132 — and the join shape grew as O(active matches) per call against
         // O(calls) growth, so it was quadratic even though both fit in cache today.
-        private async Task<List<Guid>> GetMyParticipantIds(Guid userId)
+        private async Task<List<Guid>> GetMyParticipantIds(Guid userId, bool includeRemoved = false)
         {
-            return await this.ContextBase.Set<TournamentParticipantEntity>()
-                .AsNoTracking()
+            var participants = this.ContextBase.Set<TournamentParticipantEntity>().AsNoTracking();
+            if (includeRemoved) participants = participants.IgnoreQueryFilters();
+
+            return await participants
                 .Where(p => p.UserId == userId)
                 .Select(p => p.Id!.Value)
                 .ToListAsync();
@@ -473,8 +475,11 @@ namespace GameHubz.Data.Repository
 
         // A double no-show in solo elimination is a completed feeder for the bracket only.
         // A legacy score (including 0-0), a winner or even one stored game is still a result.
+        // Only the match's own IsDeleted counts: removing a tournament, a hub or one player's entry
+        // later must not take a played match away from the players who played it.
         private IQueryable<MatchEntity> ProfileResults() => this.BaseDbSet()
-            .Where(m => m.Status == MatchStatus.Completed &&
+            .IgnoreQueryFilters()
+            .Where(m => !m.IsDeleted && m.Status == MatchStatus.Completed &&
                 (m.TeamMatchId != null || m.WinnerParticipantId != null ||
                  m.HomeUserScore != null || m.AwayUserScore != null ||
                  m.HomeGoalsTotal != null || m.AwayGoalsTotal != null ||
@@ -486,15 +491,15 @@ namespace GameHubz.Data.Repository
 
         private async Task<IQueryable<MatchEntity>> GetCompletedMatchesByUserId(Guid userId)
         {
-            // Resolve only live participant rows first, as in the badge query. Keeping the
+            // Resolve the participant rows first, as in the badge query. Keeping the
             // membership filter on Match's own columns lets PostgreSQL use the participant
             // and user indexes instead of filtering all completed matches after two joins.
-            var myParticipantIds = await GetMyParticipantIds(userId);
+            var myParticipantIds = await GetMyParticipantIds(userId, includeRemoved: true);
 
             // Who played a match: the two players on the row when it carries both, otherwise whoever
             // holds the spots. A team sub-match always carries its lineup; a solo match carries its
-            // players only once its spot changed hands after it was played (participant swap), and
-            // then the played match stays with the player who played it — not the spot's new holder.
+            // players from the moment it is completed (older rows since migration 104), so a played
+            // match stays with the player who played it — not the spot's later holder.
             // Every "am I home" below follows the same rule, so a player who later takes over the
             // opponent's spot can't turn their own old loss into a win.
             return ProfileResults()
@@ -522,19 +527,19 @@ namespace GameHubz.Data.Repository
                 .Select(m => new MatchListItemDto
                 {
                     MatchId = m.Id!.Value,
-                    HubName = m.Tournament!.Hub != null ? m.Tournament.Hub.Name : string.Empty,
+                    HubName = m.Tournament!.Hub != null && !m.Tournament.Hub.IsDeleted ? m.Tournament.Hub.Name : string.Empty,
                     TournamentName = m.Tournament!.Name,
                     ScheduledTime = m.ScheduledStartTime,
                     OpponentName = (m.HomeUserId != null && m.AwayUserId != null ? m.HomeUserId == userId : m.HomeParticipant!.UserId == userId)
-                        ? (m.AwayUser != null ? m.AwayUser.Username
-                            : (m.AwayParticipant != null && m.AwayParticipant.User != null ? m.AwayParticipant.User.Username : "Unknown"))
-                        : (m.HomeUser != null ? m.HomeUser.Username
-                            : (m.HomeParticipant != null && m.HomeParticipant.User != null ? m.HomeParticipant.User.Username : "Unknown")),
+                        ? (m.AwayUser != null && !m.AwayUser.IsDeleted ? m.AwayUser.Username
+                            : (m.AwayParticipant != null && m.AwayParticipant.User != null && !m.AwayParticipant.User.IsDeleted ? m.AwayParticipant.User.Username : "Unknown"))
+                        : (m.HomeUser != null && !m.HomeUser.IsDeleted ? m.HomeUser.Username
+                            : (m.HomeParticipant != null && m.HomeParticipant.User != null && !m.HomeParticipant.User.IsDeleted ? m.HomeParticipant.User.Username : "Unknown")),
                     OpponentAvatarUrl = (m.HomeUserId != null && m.AwayUserId != null ? m.HomeUserId == userId : m.HomeParticipant!.UserId == userId)
-                        ? (m.AwayUser != null ? m.AwayUser.AvatarUrl
-                            : (m.AwayParticipant != null && m.AwayParticipant.User != null ? m.AwayParticipant.User.AvatarUrl : null))
-                        : (m.HomeUser != null ? m.HomeUser.AvatarUrl
-                            : (m.HomeParticipant != null && m.HomeParticipant.User != null ? m.HomeParticipant.User.AvatarUrl : null)),
+                        ? (m.AwayUser != null && !m.AwayUser.IsDeleted ? m.AwayUser.AvatarUrl
+                            : (m.AwayParticipant != null && m.AwayParticipant.User != null && !m.AwayParticipant.User.IsDeleted ? m.AwayParticipant.User.AvatarUrl : null))
+                        : (m.HomeUser != null && !m.HomeUser.IsDeleted ? m.HomeUser.AvatarUrl
+                            : (m.HomeParticipant != null && m.HomeParticipant.User != null && !m.HomeParticipant.User.IsDeleted ? m.HomeParticipant.User.AvatarUrl : null)),
                     OpponentScore = (m.HomeUserId != null && m.AwayUserId != null ? m.HomeUserId == userId : m.HomeParticipant!.UserId == userId)
                         ? m.AwayUserScore
                         : m.HomeUserScore,
@@ -542,15 +547,15 @@ namespace GameHubz.Data.Repository
                         ? m.HomeUserScore
                         : m.AwayUserScore,
                     UserAvatarUrl = (m.HomeUserId != null && m.AwayUserId != null ? m.HomeUserId == userId : m.HomeParticipant!.UserId == userId)
-                        ? (m.HomeUser != null ? m.HomeUser.AvatarUrl
-                            : (m.HomeParticipant != null && m.HomeParticipant.User != null ? m.HomeParticipant.User.AvatarUrl : null))
-                        : (m.AwayUser != null ? m.AwayUser.AvatarUrl
-                            : (m.AwayParticipant != null && m.AwayParticipant.User != null ? m.AwayParticipant.User.AvatarUrl : null)),
+                        ? (m.HomeUser != null && !m.HomeUser.IsDeleted ? m.HomeUser.AvatarUrl
+                            : (m.HomeParticipant != null && m.HomeParticipant.User != null && !m.HomeParticipant.User.IsDeleted ? m.HomeParticipant.User.AvatarUrl : null))
+                        : (m.AwayUser != null && !m.AwayUser.IsDeleted ? m.AwayUser.AvatarUrl
+                            : (m.AwayParticipant != null && m.AwayParticipant.User != null && !m.AwayParticipant.User.IsDeleted ? m.AwayParticipant.User.AvatarUrl : null)),
                     Username = (m.HomeUserId != null && m.AwayUserId != null ? m.HomeUserId == userId : m.HomeParticipant!.UserId == userId)
-                        ? (m.HomeUser != null ? m.HomeUser.Username
-                            : (m.HomeParticipant != null && m.HomeParticipant.User != null ? m.HomeParticipant.User.Username : "Unknown"))
-                        : (m.AwayUser != null ? m.AwayUser.Username
-                            : (m.AwayParticipant != null && m.AwayParticipant.User != null ? m.AwayParticipant.User.Username : "Unknown")),
+                        ? (m.HomeUser != null && !m.HomeUser.IsDeleted ? m.HomeUser.Username
+                            : (m.HomeParticipant != null && m.HomeParticipant.User != null && !m.HomeParticipant.User.IsDeleted ? m.HomeParticipant.User.Username : "Unknown"))
+                        : (m.AwayUser != null && !m.AwayUser.IsDeleted ? m.AwayUser.Username
+                            : (m.AwayParticipant != null && m.AwayParticipant.User != null && !m.AwayParticipant.User.IsDeleted ? m.AwayParticipant.User.Username : "Unknown")),
                     IsWin = m.WinnerParticipantId != null &&
                         ((m.HomeUserId != null && m.AwayUserId != null ? m.HomeUserId == userId : m.HomeParticipant!.UserId == userId)
                             ? m.WinnerParticipantId == m.HomeParticipantId
@@ -618,9 +623,10 @@ namespace GameHubz.Data.Repository
         // recent match for the "Last meeting" card.
         public async Task<HeadToHeadDto> GetHeadToHead(Guid userId, Guid opponentId)
         {
-            // Resolve both players' live solo participant IDs in one round trip. The
+            // Resolve both players' solo participant IDs in one round trip. The
             // membership predicate then uses Match's indexed columns on both sides.
             var participants = await this.ContextBase.Set<TournamentParticipantEntity>()
+                .IgnoreQueryFilters()
                 .AsNoTracking()
                 .Where(p => p.UserId == userId || p.UserId == opponentId)
                 .Select(p => new { Id = p.Id!.Value, p.UserId })
@@ -650,7 +656,7 @@ namespace GameHubz.Data.Repository
                     m.ScheduledStartTime,
                     m.ModifiedOn,
                     TournamentName = m.Tournament!.Name,
-                    HubName = m.Tournament!.Hub != null ? m.Tournament.Hub.Name : string.Empty,
+                    HubName = m.Tournament!.Hub != null && !m.Tournament.Hub.IsDeleted ? m.Tournament.Hub.Name : string.Empty,
                 })
                 .ToListAsync();
 
@@ -1154,6 +1160,16 @@ namespace GameHubz.Data.Repository
                     .SetProperty(m => m.AwayUserId, awayUserId));
 
             return updated == 1;
+        }
+
+        // Everything that would be left without its player if this spot were removed or handed over.
+        public Task<bool> HasRecordedMatches(Guid participantId)
+        {
+            return this.BaseDbSet()
+                .AnyAsync(m => (m.HomeParticipantId == participantId || m.AwayParticipantId == participantId)
+                    && (m.Status == MatchStatus.Completed || m.Status == MatchStatus.NoShow
+                        || m.Status == MatchStatus.TieBreakRequired
+                        || m.HomeUserScore != null || m.AwayUserScore != null || m.ProposedByUserId != null));
         }
 
         public async Task<MatchEntity?> GetWithStage(Guid id)

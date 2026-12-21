@@ -334,6 +334,8 @@
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>Marked the admin help request as resolved.</value></data>
   <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Finish or cancel all active tournaments before deleting this hub.</value></data>
+  <data name="BusinessRule.PlayedBeforeSwapCorrectOnly" xml:space="preserve"><value>This match was played before a player was replaced, so its result can't be deleted. Correct the score instead.</value></data>
+  <data name="BusinessRule.EntryHasPlayedMatches" xml:space="preserve"><value>This entry already has recorded matches, so it can't be removed or given to someone else here.</value></data>
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>This match already has a recorded or proposed result. Resolve it before making changes.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Players and teams can only be removed before the tournament starts and while it is still open for changes.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>The match format changed. Refresh and try again.</value></data>

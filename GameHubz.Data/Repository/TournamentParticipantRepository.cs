@@ -239,7 +239,9 @@ namespace GameHubz.Data.Repository
 
         public async Task<Dictionary<Guid, Guid>> GetSoloUserIdsByParticipant(Guid tournamentId)
         {
+            // Removed entries too: their holder still played the matches recorded on them.
             return await this.BaseDbSet()
+                .IgnoreQueryFilters()
                 .Where(tp => tp.TournamentId == tournamentId && tp.UserId.HasValue)
                 .Select(tp => new { Id = tp.Id!.Value, UserId = tp.UserId!.Value })
                 .ToDictionaryAsync(x => x.Id, x => x.UserId);

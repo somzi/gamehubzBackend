@@ -31,6 +31,9 @@
     <None Include="..\GameHubz.DataMigrations\Migration_00103_Unique_Pending_Friend_Request.cs"
           Link="Fixtures\Migration_00103_Unique_Pending_Friend_Request.cs"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\GameHubz.DataMigrations\Migration_00104_Backfill_Solo_Match_Players.cs"
+          Link="Fixtures\Migration_00104_Backfill_Solo_Match_Players.cs"
+          CopyToOutputDirectory="PreserveNewest" />
     <None Update="appsettings.json">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>

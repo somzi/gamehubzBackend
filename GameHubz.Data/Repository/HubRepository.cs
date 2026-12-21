@@ -197,8 +197,10 @@ namespace GameHubz.Data.Repository
         {
             var completed = this.ContextBase.Set<MatchEntity>()
                 .AsNoTracking()
-                .Where(m => m.Status == MatchStatus.Completed
-                    && m.Tournament!.HubId == hubId);
+                // A removed entry must not take its played matches off the board, for either player.
+                .IgnoreQueryFilters()
+                .Where(m => !m.IsDeleted && m.Status == MatchStatus.Completed
+                    && m.Tournament!.HubId == hubId && !m.Tournament.IsDeleted);
 
             // Team sub-matches carry the player directly (HomeUserId/AwayUserId); solo matches
             // resolve through the participant. No winner = draw.

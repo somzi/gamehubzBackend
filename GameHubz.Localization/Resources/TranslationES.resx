@@ -334,6 +334,8 @@
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>La solicitud de ayuda al administrador se ha marcado como resuelta.</value></data>
   <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Finaliza o cancela todos los torneos activos antes de eliminar este hub.</value></data>
+  <data name="BusinessRule.PlayedBeforeSwapCorrectOnly" xml:space="preserve"><value>Este partido se jugó antes de sustituir a un jugador, así que su resultado no se puede eliminar. Corrige el marcador.</value></data>
+  <data name="BusinessRule.EntryHasPlayedMatches" xml:space="preserve"><value>Esta inscripción ya tiene partidos registrados, así que aquí no se puede eliminar ni asignar a otra persona.</value></data>
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Este partido ya tiene un resultado registrado o propuesto. Resuélvelo antes de hacer cambios.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Solo se pueden eliminar jugadores y equipos antes de que comience el torneo y mientras se permitan cambios.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>El formato del partido ha cambiado. Actualiza e inténtalo de nuevo.</value></data>

@@ -38,6 +38,11 @@
             DateTime resolvedOn);
 
         /// <summary>
+        /// Whether the spot has any match that was played, reported or administratively closed.
+        /// </summary>
+        Task<bool> HasRecordedMatches(Guid participantId);
+
+        /// <summary>
         /// Stores a result proposal on a match that is still undecided, touching only the proposal
         /// columns. False when the match was decided meanwhile or someone else's report is waiting.
         /// </summary>

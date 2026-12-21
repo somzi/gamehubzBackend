@@ -3034,9 +3034,9 @@ namespace GameHubz.Logic.Services
         }
 
         /// <summary>
-        /// A solo match carries players on the row (HomeUserId / AwayUserId) only after a participant
-        /// swap: they record who actually played it, so the result stays on that player's profile
-        /// (see TournamentParticipantService.StampPlayedMatches). Once the result is wiped the match
+        /// A completed solo match carries its players on the row (HomeUserId / AwayUserId): they record
+        /// who actually played it, so the result stays on that player's profile whatever happens to
+        /// the spot later (see <see cref="StampSoloPlayedBy"/>). Once the result is wiped the match
         /// is played again by whoever holds the spots now, so the record goes with it. Team
         /// sub-matches keep theirs: there the row's players ARE the lineup.
         /// </summary>
@@ -3046,6 +3046,34 @@ namespace GameHubz.Logic.Services
 
             match.HomeUserId = null;
             match.AwayUserId = null;
+        }
+
+        // A correction keeps the players already on the row. A no-show that got a real result after all
+        // was played by whoever holds the spots now, even if a swap had stamped it before.
+        private static void StampSoloPlayedBy(MatchEntity match, bool playedBefore)
+        {
+            if (match.TeamMatchId.HasValue
+                || (playedBefore && match.HomeUserId.HasValue && match.AwayUserId.HasValue)
+                || match.HomeParticipant?.UserId is not Guid home
+                || match.AwayParticipant?.UserId is not Guid away)
+                return;
+
+            match.HomeUserId = home;
+            match.AwayUserId = away;
+        }
+
+        /// <summary>
+        /// A result played before one of its players was swapped out can be corrected, never deleted:
+        /// entering it again would credit it to the player who took the spot over.
+        /// </summary>
+        private void EnsurePlayedByCurrentHolders(MatchEntity match)
+        {
+            if (match.TeamMatchId.HasValue || match.HomeUserId == null || match.AwayUserId == null
+                || (match.WinnerParticipantId == null && !match.HasRecordedPlay))
+                return;
+
+            if (match.HomeUserId != match.HomeParticipant?.UserId || match.AwayUserId != match.AwayParticipant?.UserId)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.PlayedBeforeSwapCorrectOnly"]);
         }
 
         /// <summary>
@@ -3106,6 +3134,9 @@ namespace GameHubz.Logic.Services
             {
                 // It also writes the players who played the spot's finished matches onto those rows
                 // (StampPlayedMatches). A row loaded before that and saved now would write them back out.
+                // A result entered meanwhile writes them too, and that is what the caller should hear.
+                if (IsFinished(current.Status) && !IsFinished(match.Status))
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchAlreadyCompleted"]);
                 if (current.HomeUserId != match.HomeUserId || current.AwayUserId != match.AwayUserId)
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchParticipantsChanged"]);
 
@@ -3226,6 +3257,7 @@ namespace GameHubz.Logic.Services
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
 
                 match = fresh;
+                EnsurePlayedByCurrentHolders(match);
                 var (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
                 var lockReason = await GetDownstreamLockReasonAsync(match, nextMatch, loserBracketMatch, forEdit: false);
                 if (lockReason != null)
@@ -4547,8 +4579,10 @@ namespace GameHubz.Logic.Services
             int homeScore = series.HomeScore;
             int awayScore = series.AwayScore;
 
+            bool playedBefore = match.WinnerParticipantId.HasValue || match.HasRecordedPlay;
             ApplySeriesToMatch(match, series);
             match.Status = MatchStatus.Completed;
+            StampSoloPlayedBy(match, playedBefore);
 
             // Result entered straight through the bracket without ever scheduling — stamp the
             // entry time so the match doesn't show without a date. A real scheduled time is kept.

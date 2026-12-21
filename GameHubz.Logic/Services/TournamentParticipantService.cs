@@ -165,6 +165,50 @@ namespace GameHubz.Logic.Services
         // SaveEntity is the only path that adds a new participant (called from registration approval
         // and team registration flow). Invalidate the participants cache so the next read sees the
         // new participant immediately instead of waiting for the 2-minute TTL.
+        public override async Task<TournamentParticipantDto> SaveEntity(TournamentParticipantPost inputDto, bool doSave = true)
+        {
+            if (inputDto.Id is not Guid id || id == Guid.Empty)
+                return await base.SaveEntity(inputDto, doSave);
+
+            return await this.WithUnplayedEntryAsync(
+                id,
+                current => current.UserId != inputDto.UserId || current.TeamId != inputDto.TeamId || current.TournamentId != inputDto.TournamentId,
+                () => base.SaveEntity(inputDto, doSave));
+        }
+
+        public override async Task DeleteEntity(Guid id, bool doSave = true)
+        {
+            await this.WithUnplayedEntryAsync(id, _ => true, async () =>
+            {
+                await base.DeleteEntity(id, doSave);
+                return true;
+            });
+        }
+
+        // The entry says who held the spot in every match on it. Once one has been played it can't be
+        // removed or handed to someone else here: a player change goes through the swap, which keeps
+        // the played matches with the player who played them. Checked under the lock every result
+        // write takes, so a result can't land in between.
+        private async Task<T> WithUnplayedEntryAsync<T>(Guid id, Func<TournamentParticipantEntity, bool> changesHolder, Func<Task<T>> write)
+        {
+            var entry = await this.AppUnitOfWork.TournamentParticipantRepository.ShallowGetById(id);
+            if (entry?.TournamentId is not Guid tournamentId || !changesHolder(entry))
+                return await write();
+
+            await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(tournamentId);
+            try
+            {
+                if (await this.AppUnitOfWork.MatchRepository.HasRecordedMatches(id))
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.EntryHasPlayedMatches"]);
+
+                return await write();
+            }
+            finally
+            {
+                await this.AppUnitOfWork.TournamentRepository.ReleaseAdvancementLock(tournamentId);
+            }
+        }
+
         protected override async Task BeforeSave(TournamentParticipantEntity entity, TournamentParticipantPost inputDto, bool isNew)
         {
             if (entity.TournamentId.HasValue)
@@ -593,7 +637,8 @@ namespace GameHubz.Logic.Services
         }
 
         /// <summary>
-        /// Writes both players onto every played solo match of the spot that doesn't carry them yet.
+        /// Writes both players onto every played solo match of the spot that doesn't carry them yet
+        /// (a result stores them itself since 4.3.0; this covers older rows and no-shows).
         /// Profiles, head-to-head and the hub leaderboard read "the players on the row first, then the
         /// spot's holder", so after the swap those results stay with the players who played them —
         /// the incoming player starts from their own next match. The tournament itself (standings,
@@ -621,7 +666,8 @@ namespace GameHubz.Logic.Services
                 if (!holders.TryGetValue(match.HomeParticipantId!.Value, out Guid homeUserId)
                     || !holders.TryGetValue(match.AwayParticipantId!.Value, out Guid awayUserId))
                 {
-                    continue;
+                    // Without both players on the row the newcomer would inherit the played match.
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.EntryHasPlayedMatches"]);
                 }
 
                 if (await this.AppUnitOfWork.MatchRepository.TryStampPlayedBy(match.Id!.Value, homeUserId, awayUserId))

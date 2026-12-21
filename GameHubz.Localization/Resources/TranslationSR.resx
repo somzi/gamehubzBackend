@@ -334,6 +334,8 @@
   </data>
   <data name="Chat.AdminHelpResolved" xml:space="preserve"><value>Zahtev za pomoć admina je označen kao rešen.</value></data>
   <data name="BusinessRule.HubHasActiveTournaments" xml:space="preserve"><value>Pre brisanja huba završite ili otkažite sve aktivne turnire.</value></data>
+  <data name="BusinessRule.PlayedBeforeSwapCorrectOnly" xml:space="preserve"><value>Ovaj meč je odigran pre zamene igrača, pa rezultat ne može da se obriše. Ispravi rezultat umesto toga.</value></data>
+  <data name="BusinessRule.EntryHasPlayedMatches" xml:space="preserve"><value>Ova prijava već ima zabeležene mečeve, pa ovde ne može da se ukloni niti dodeli drugome.</value></data>
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Meč već ima upisan ili predložen rezultat. Prvo razrešite rezultat.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Igrače i timove možete ukloniti samo pre početka turnira, dok su izmene dozvoljene.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>Format meča je promenjen. Osveži i pokušaj ponovo.</value></data>

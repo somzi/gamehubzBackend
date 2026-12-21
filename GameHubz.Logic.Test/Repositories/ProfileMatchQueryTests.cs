@@ -83,20 +83,20 @@ public sealed class ProfileMatchQueryTests
         }
     }
 
-    [TestCase("solo", 16)]
+    [TestCase("solo", 17)]
     [TestCase("opponent", 12)]
     [TestCase("team-only", 2)]
-    [TestCase("deleted-participant", 0)]
+    [TestCase("deleted-participant", 2)]
     [TestCase("unrelated", 2)]
     [TestCase("missing", 0)]
     public async Task ProfileQueries_PreserveLegacyMembershipResultsOrderingAndPages(string user, int count)
     {
         var userId = users[user];
         // Keep the original navigation-based predicate as an independent SQL baseline.
-        // Includes hydrate only reference navigations for expected DTOs; soft-delete filters
-        // still come from the production EF model.
-        var legacy = await context.Set<MatchEntity>().AsNoTracking()
-            .Where(m => m.Status == MatchStatus.Completed &&
+        // Includes hydrate only reference navigations for expected DTOs. A removed entry keeps its
+        // played matches; only a deleted match itself disappears.
+        var legacy = await context.Set<MatchEntity>().AsNoTracking().IgnoreQueryFilters()
+            .Where(m => !m.IsDeleted && m.Status == MatchStatus.Completed &&
                 ((m.TeamMatchId == null && m.HomeParticipantId != null && m.AwayParticipantId != null &&
                     (m.HomeParticipant!.UserId == userId || m.AwayParticipant!.UserId == userId))
                 || (m.TeamMatchId != null && m.HomeUserId != null && m.AwayUserId != null &&
@@ -200,7 +200,7 @@ public sealed class ProfileMatchQueryTests
         }
     }
 
-    [TestCase("solo", "opponent", 16)]
+    [TestCase("solo", "opponent", 17)]
     [TestCase("team-only", "solo", 2)]
     public async Task DeletedHub_OnlyRemovesActiveFixtures_PreservesScoresStatsFormAndHeadToHead(
         string player, string rival, int count)
@@ -246,15 +246,15 @@ public sealed class ProfileMatchQueryTests
     }
 
     [Test]
-    public async Task ParticipantIds_AreRefreshedAfterSoftDeleteOnTheSameRepository()
+    public async Task RemovedEntries_KeepTheirPlayedMatches()
     {
         var userId = users["solo"];
         var repo = new MatchRepository(context, new DateTimeProvider(), null!, null!, null!);
-        Assert.That((await repo.GetStatsByUserId(userId)).TotalMatches, Is.EqualTo(16));
+        Assert.That((await repo.GetStatsByUserId(userId)).TotalMatches, Is.EqualTo(17));
         await context.Set<TournamentParticipantEntity>().Where(p => p.UserId == userId)
             .ExecuteUpdateAsync(s => s.SetProperty(p => p.IsDeleted, true));
-        Assert.That((await repo.GetStatsByUserId(userId)).TotalMatches, Is.EqualTo(2),
-            "Only direct team-player matches should remain after all solo participations are deleted.");
+        Assert.That((await repo.GetStatsByUserId(userId)).TotalMatches, Is.EqualTo(17),
+            "Removing an entry never takes away the matches already played on it.");
     }
 
     [TestCase("solo", "opponent")]
@@ -270,8 +270,8 @@ public sealed class ProfileMatchQueryTests
     {
         var userId = users[user];
         var opponentId = users[opponent];
-        var legacy = await context.Set<MatchEntity>().AsNoTracking()
-            .Where(m => m.Status == MatchStatus.Completed &&
+        var legacy = await context.Set<MatchEntity>().AsNoTracking().IgnoreQueryFilters()
+            .Where(m => !m.IsDeleted && m.Status == MatchStatus.Completed &&
                 ((m.TeamMatchId == null && m.HomeParticipantId != null && m.AwayParticipantId != null &&
                     ((m.HomeParticipant!.UserId == userId && m.AwayParticipant!.UserId == opponentId)
                     || (m.HomeParticipant!.UserId == opponentId && m.AwayParticipant!.UserId == userId)))
