@@ -108,6 +108,47 @@ internal sealed class StandingsDrawTests(bool postgres) : PlayedMatchTestBase(po
         Assert.That(Bracket(h, tid), Is.Not.Empty);
     }
 
+    // A no-show is part of the table the bracket was drawn from, exactly like a score.
+    [TestCase(TournamentFormat.Swiss)]
+    [TestCase(TournamentFormat.GroupStageWithKnockout)]
+    public async Task DrawnBracket_LocksNoShowsToo_AndPlayedKnockoutMatchesStay(TournamentFormat format)
+    {
+        var h = NewHarness();
+        Guid tid;
+        StageType table;
+        if (format == TournamentFormat.Swiss)
+        {
+            table = StageType.Swiss;
+            tid = await h.SeedSoloTournamentAsync(format, 8, swissRoundsCount: 1, swissKnockoutQualifiers: 4, swissDirectQualifiers: 4);
+            await h.NewService().GenerateSwissTournament(tid);
+        }
+        else
+        {
+            table = StageType.GroupStage;
+            tid = await h.SeedSoloTournamentAsync(format, 8);
+            await h.NewService().GenerateGroupStageWithKnockout(tid, numberOfGroups: 2, qualifiersPerGroup: 2);
+        }
+
+        var missed = InStage(h, tid, table).First();
+        await h.NewService().ApplyDoubleWalkover(missed.Id!.Value);
+        await PlayAsync(h, tid, table);
+        Assert.That(h.Match(missed.Id.Value).Status, Is.EqualTo(MatchStatus.NoShow));
+        var field = Bracket(h, tid).Where(m => m.RoundNumber == 1).ToList();
+        Assert.That(field, Is.Not.Empty, "precondition: drawn");
+        await using (var context = h.ReadContext())
+            await context.Set<MatchEntity>().Where(m => m.TournamentId == tid).ExecuteUpdateAsync(s => s.SetProperty(m => m.RoundOpenAt, (DateTime?)null));
+        var knockout = field[0];
+        await h.NewService().UpdateMatchResult(Result(tid, knockout.Id!.Value, 3, 1));
+
+        Assert.That(await RefusalAsync(h.NewService().UpdateMatchResult(Result(tid, missed.Id.Value, 9, 0))), Is.Not.Null);
+
+        Assert.That(h.Match(missed.Id.Value).Status, Is.EqualTo(MatchStatus.NoShow));
+        var played = h.Match(knockout.Id.Value);
+        await AssertBothProfilesAsync(h, knockout.Id.Value, played.HomeUserId!.Value, played.AwayUserId!.Value, 3, 1);
+        Assert.That(Bracket(h, tid).Where(m => m.RoundNumber == 1).Select(m => (m.Id, m.HomeParticipantId, m.AwayParticipantId)),
+            Is.EqualTo(field.Select(m => (m.Id, m.HomeParticipantId, m.AwayParticipantId))));
+    }
+
     [Test]
     public async Task Reset_RefusesOnceAPlayInMatchWasPlayed()
     {

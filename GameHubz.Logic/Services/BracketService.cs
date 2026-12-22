@@ -2875,6 +2875,15 @@ namespace GameHubz.Logic.Services
                     }
                 }
 
+                // A solo no-show closed its group or Swiss fixture and the draw counted it that way: a score
+                // entered over it now would change the table under a drawn bracket, like any correction.
+                if (match.Status == MatchStatus.NoShow && !match.TeamMatchId.HasValue
+                    && FeedsDrawByStandings(match.TournamentStage?.Type))
+                {
+                    var drawnReason = await GetDownstreamLockReasonAsync(match, nextMatch, loserBracketMatch, forEdit: true);
+                    if (drawnReason != null) throw new BusinessRuleException(drawnReason);
+                }
+
                 await ReopenVoidedTeamParentForRereportAsync(match, nextMatch, loserBracketMatch);
                 if (parked)
                     await SaveSoloTieBreakPendingAsync(match, series);
