@@ -74,8 +74,8 @@ public sealed class PrivateTeamJoinTests
         Assert.That(await context.Set<TournamentTeamMemberEntity>().CountAsync(m => m.UserId == applicantId), Is.EqualTo(1));
     }
 
-    private static ApplicationContext NewContext() => new(new DbContextOptionsBuilder<ApplicationContext>()
-        .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+    // Entries take the tournament's locks, which need a relational database.
+    private static ApplicationContext NewContext() => new BracketTestHarness(useSqlite: true).ReadContext();
 
     [Test]
     public async Task LegacyPublicJoin_WithoutRequestBody_StillWorksOverHttp()

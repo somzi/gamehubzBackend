@@ -1,9 +1,12 @@
+using GameHubz.DataModels.Enums;
+
 namespace GameHubz.DataModels.Models
 {
     public class TeamJoinData
     {
         public Guid TeamId { get; set; }
         public Guid TournamentId { get; set; }
+        public TournamentStatus TournamentStatus { get; set; }
         public Guid CaptainUserId { get; set; }
         public string TeamName { get; set; } = "";
         public int? TeamSize { get; set; }

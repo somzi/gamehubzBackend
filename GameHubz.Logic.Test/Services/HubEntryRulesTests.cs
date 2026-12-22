@@ -121,6 +121,23 @@ namespace GameHubz.Logic.Test.Services
         }
 
         [Test]
+        public async Task Rejection_ArrivingAfterTheApproval_IsRefused()
+        {
+            var approved = await SeedPendingRegistration(soloCup, player);
+            var rejected = await SeedPendingRegistration(soloCup, mate);
+            await As(owner).Registrations.ApproveRegistration(approved);
+
+            Assert.That(async () => await As(owner).Registrations.RejectRegistration(approved),
+                Throws.TypeOf<BusinessRuleException>().With.Message.EqualTo(loc["BusinessRule.RegistrationAlreadyApproved"]));
+            await As(owner).Registrations.RejectRegistration(rejected);
+            await As(owner).Registrations.RejectRegistration(rejected);
+
+            using var ctx = harness.ReadContext();
+            Assert.That(ctx.Set<TournamentRegistrationEntity>().Single(r => r.Id == approved).Status, Is.EqualTo(TournamentRegistrationStatus.Approved));
+            Assert.That(ctx.Set<TournamentRegistrationEntity>().Single(r => r.Id == rejected).Status, Is.EqualTo(TournamentRegistrationStatus.Rejected));
+        }
+
+        [Test]
         public async Task BulkApproval_WithOneBannedPlayer_RefusesTheWholeBatch()
         {
             var banned = await SeedPendingRegistration(soloCup, player);

@@ -445,7 +445,9 @@ namespace GameHubz.Logic.Test.Bracket
             return new TournamentTeamService(
                 factory, reader, localization, Cache, Notifications, BuildBadgeService(factory, reader),
                 new TournamentAuthorizationService(factory, reader, localization, Cache, userHubService: null!),
-                null!);
+                // Following the hub after an entry never fails the entry; here it has nothing to follow with.
+                new UserHubRequestService(factory, null!, localization, null!, null!, null!, reader,
+                    Cache, null!, null!, null!, NullLogger<UserHubRequestService>.Instance));
         }
 
         /// <summary>TournamentParticipantService as the default (admin) user — drives the player swap.</summary>

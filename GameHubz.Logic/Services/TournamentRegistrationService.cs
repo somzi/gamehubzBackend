@@ -453,9 +453,20 @@ namespace GameHubz.Logic.Services
             // F35: rejecting a registration is a manager action.
             await this.EnsureCanManageTournament(tournamentRegistration.TournamentId);
 
-            await SetRegistrationStatus(tournamentRegistration, TournamentRegistrationStatus.Rejected);
+            // Under the entry lock, on a fresh read: a second manager can approve the same row at this
+            // moment, and the player would then be in the tournament with a rejected registration.
+            await this.AppUnitOfWork.ExecuteInTransactionAsync(async () =>
+            {
+                await this.AppUnitOfWork.TournamentRepository.LockEntry(tournamentRegistration.TournamentId!.Value);
 
-            await this.SaveAsync();
+                var current = await this.AppUnitOfWork.TournamentRegistrationRepository.ShallowGetByIdOrThrowIfNull(registrationId);
+                if (current.Status == TournamentRegistrationStatus.Approved)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.RegistrationAlreadyApproved"]);
+
+                await SetRegistrationStatus(current, TournamentRegistrationStatus.Rejected);
+                await this.SaveAsync();
+                return true;
+            });
 
             await cacheService.RemoveAsync($"tournament:{tournamentRegistration.TournamentId}");
 

@@ -44,9 +44,7 @@ namespace GameHubz.Logic.Services
                         ? this.LocalizationService["BusinessRule.RegistrationNotOpenedYet"]
                         : this.LocalizationService["BusinessRule.TournamentRegistrationNotOpen"]);
 
-            var alreadyInTeam = await this.AppUnitOfWork.TournamentTeamMemberRepository.ExistsInTournament(user.UserId, request.TournamentId);
-            if (alreadyInTeam)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserAlreadyInATeam"]);
+            await this.EnsureNotInATeam(user.UserId, request.TournamentId);
 
             // Banned from the hub, out of its tournaments (HubBans) — before the code check below.
             await HubBans.EnsureCallerNotBannedAsync(this.AppUnitOfWork, this.LocalizationService, tournament.HubId, user.UserId);
@@ -69,8 +67,6 @@ namespace GameHubz.Logic.Services
                 CreatedOn = DateTime.UtcNow
             };
 
-            await this.AppUnitOfWork.TournamentTeamRepository.AddEntity(team, this.UserContextReader);
-
             var member = new TournamentTeamMemberEntity
             {
                 Id = Guid.NewGuid(),
@@ -79,9 +75,18 @@ namespace GameHubz.Logic.Services
                 JoinedAt = DateTime.UtcNow
             };
 
-            await this.AppUnitOfWork.TournamentTeamMemberRepository.AddEntity(member, this.UserContextReader);
+            await TournamentRoster.WithEntryLocksAsync(this, request.TournamentId, async () =>
+            {
+                var current = await this.AppUnitOfWork.TournamentRepository.ShallowGetByIdOrThrowIfNull(request.TournamentId);
+                if (current.Status != TournamentStatus.RegistrationOpen)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentRegistrationNotOpen"]);
+                await this.EnsureNotInATeam(user.UserId, request.TournamentId);
 
-            await this.SaveAsync();
+                await this.AppUnitOfWork.TournamentTeamRepository.AddEntity(team, this.UserContextReader);
+                await this.AppUnitOfWork.TournamentTeamMemberRepository.AddEntity(member, this.UserContextReader);
+                await this.SaveAsync();
+                return true;
+            });
 
             await InvalidateCache(request.TournamentId);
 
@@ -150,20 +155,7 @@ namespace GameHubz.Logic.Services
             var data = await this.AppUnitOfWork.TournamentTeamRepository.GetTeamForJoin(teamId, user.UserId);
             if (data == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
 
-            // The direct join route must not bypass the captain's approval setting.
-            if (data.RequiresApproval)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamRequiresJoinRequest"]);
-
-            if (!data.TeamSize.HasValue)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamSizeNotConfigured"]);
-
-            // Capacity is the lineup plus whatever bench the organizer granted, so a team with a
-            // full lineup still has room while it has empty bench slots.
-            if (data.CurrentMemberCount >= data.RosterCapacity)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamFull"]);
-
-            if (data.UserAlreadyInTournament)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserAlreadyInATeam"]);
+            this.EnsureCanEnterTeam(data, byRequest: false);
 
             await HubBans.EnsureCallerNotBannedAsync(
                 this.AppUnitOfWork, this.LocalizationService,
@@ -174,19 +166,25 @@ namespace GameHubz.Logic.Services
             // (TournamentJoinCodes), so it must not be burnt on a join that fails for another reason.
             await EnsurePrivateTeamAccess(data.TournamentId, joinCode, user.UserId);
 
-            bool joinsAsReserve = data.CurrentStarterCount >= data.TeamSize.Value;
-
-            var member = new TournamentTeamMemberEntity
+            bool joinsAsReserve = await TournamentRoster.WithEntryLocksAsync(this, data.TournamentId, async () =>
             {
-                Id = Guid.NewGuid(),
-                TeamId = data.TeamId,
-                UserId = user.UserId,
-                JoinedAt = DateTime.UtcNow,
-                IsReserve = joinsAsReserve
-            };
+                // The last place can be gone since the read above, or the tournament over.
+                data = await this.AppUnitOfWork.TournamentTeamRepository.GetTeamForJoin(teamId, user.UserId)
+                    ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
+                this.EnsureCanEnterTeam(data, byRequest: false);
 
-            await this.AppUnitOfWork.TournamentTeamMemberRepository.AddEntity(member, this.UserContextReader);
-            await this.SaveAsync();
+                bool asReserve = data.CurrentStarterCount >= data.TeamSize!.Value;
+                await this.AppUnitOfWork.TournamentTeamMemberRepository.AddEntity(new TournamentTeamMemberEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TeamId = data.TeamId,
+                    UserId = user.UserId,
+                    JoinedAt = DateTime.UtcNow,
+                    IsReserve = asReserve
+                }, this.UserContextReader);
+                await this.SaveAsync();
+                return asReserve;
+            });
 
             await InvalidateCache(data.TournamentId);
 
@@ -217,21 +215,8 @@ namespace GameHubz.Logic.Services
             var data = await this.AppUnitOfWork.TournamentTeamRepository.GetTeamForJoin(teamId, user.UserId);
             if (data == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
 
-            if (!data.RequiresApproval)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamIsPublicUseJoin"]);
-
-            if (!data.TeamSize.HasValue)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamSizeNotConfigured"]);
-
-            if (data.CurrentMemberCount >= data.RosterCapacity)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamFull"]);
-
-            if (data.UserAlreadyInTournament)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserAlreadyInATeam"]);
-
-            var alreadyRequested = await this.AppUnitOfWork.TeamJoinRequestRepository.HasPendingRequest(teamId, user.UserId);
-            if (alreadyRequested)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.PendingRequestForTeam"]);
+            this.EnsureCanEnterTeam(data, byRequest: true);
+            await this.EnsureNoPendingRequest(teamId, user.UserId);
 
             await HubBans.EnsureCallerNotBannedAsync(
                 this.AppUnitOfWork, this.LocalizationService,
@@ -240,17 +225,24 @@ namespace GameHubz.Logic.Services
             // Last, for the same reason as in JoinTeam: a code check spends an attempt.
             await EnsurePrivateTeamAccess(data.TournamentId, joinCode, user.UserId);
 
-            var request = new TeamJoinRequestEntity
+            await TournamentRoster.WithEntryLocksAsync(this, data.TournamentId, async () =>
             {
-                Id = Guid.NewGuid(),
-                TeamId = data.TeamId,
-                UserId = user.UserId,
-                Status = JoinRequestStatus.Pending,
-                CreatedOn = DateTime.UtcNow
-            };
+                data = await this.AppUnitOfWork.TournamentTeamRepository.GetTeamForJoin(teamId, user.UserId)
+                    ?? throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamNotFound"]);
+                this.EnsureCanEnterTeam(data, byRequest: true);
+                await this.EnsureNoPendingRequest(teamId, user.UserId);
 
-            await this.AppUnitOfWork.TeamJoinRequestRepository.AddEntity(request, this.UserContextReader);
-            await this.SaveAsync();
+                await this.AppUnitOfWork.TeamJoinRequestRepository.AddEntity(new TeamJoinRequestEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TeamId = data.TeamId,
+                    UserId = user.UserId,
+                    Status = JoinRequestStatus.Pending,
+                    CreatedOn = DateTime.UtcNow
+                }, this.UserContextReader);
+                await this.SaveAsync();
+                return true;
+            });
 
             // The captain has a new join request waiting — bump their badge and push.
             await this.badgeService.PushAsync(data.CaptainUserId);
@@ -376,48 +368,51 @@ namespace GameHubz.Logic.Services
         {
             var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
-            var request = await this.AppUnitOfWork.TeamJoinRequestRepository.GetByIdWithTeam(requestId);
-            if (request == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.RequestNotFound"]);
+            Guid tournamentId = await this.GetTournamentOfRequest(requestId, user.UserId, "BusinessRule.OnlyCaptainApprove");
 
-            var team = request.Team!;
-
-            if (team.CaptainUserId != user.UserId)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyCaptainApprove"]);
-
-            var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(team.TournamentId!.Value);
-
-            if (!tournament.TeamSize.HasValue)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamSizeNotConfigured"]);
-
-            int rosterCapacity = RosterCapacity(tournament);
-            if (team.Members.Count >= rosterCapacity)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamFull"]);
-
-            var alreadyInTeam = await this.AppUnitOfWork.TournamentTeamMemberRepository.ExistsInTournament(request.UserId!.Value, team.TournamentId!.Value);
-            if (alreadyInTeam)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserAlreadyInATeam"]);
-
-            // A ban placed after the request still keeps the player out of the roster (HubBans).
-            await HubBans.EnsureNoneBannedAsync(this.AppUnitOfWork, this.LocalizationService, tournament.HubId, [request.UserId.Value]);
-
-            var member = new TournamentTeamMemberEntity
+            var (request, team, tournament, member) = await TournamentRoster.WithEntryLocksAsync(this, tournamentId, async () =>
             {
-                Id = Guid.NewGuid(),
-                TeamId = team.Id,
-                UserId = request.UserId,
-                JoinedAt = DateTime.UtcNow,
-                // Lineup first, bench afterwards — see JoinsAsReserve.
-                IsReserve = JoinsAsReserve(tournament, team.Members.Count(m => !m.IsReserve))
-            };
+                var request = await this.AppUnitOfWork.TeamJoinRequestRepository.GetByIdWithTeam(requestId);
+                if (request?.Team is not TournamentTeamEntity team)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.RequestNotFound"]);
 
-            await this.AppUnitOfWork.TournamentTeamMemberRepository.AddEntity(member, this.UserContextReader);
+                if (request.Status != JoinRequestStatus.Pending)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.RequestNoLongerPending"]);
 
-            request.Status = JoinRequestStatus.Approved;
-            await this.AppUnitOfWork.TeamJoinRequestRepository.UpdateEntity(request, this.UserContextReader);
+                var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(tournamentId);
+                this.EnsureRosterOpen(tournament.Status);
 
-            await this.SaveAsync();
+                if (!tournament.TeamSize.HasValue)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamSizeNotConfigured"]);
 
-            await InvalidateCache(team.TournamentId!.Value);
+                if (team.Members.Count >= RosterCapacity(tournament))
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamFull"]);
+
+                await this.EnsureNotInATeam(request.UserId!.Value, tournamentId);
+
+                // A ban placed after the request still keeps the player out of the roster (HubBans).
+                await HubBans.EnsureNoneBannedAsync(this.AppUnitOfWork, this.LocalizationService, tournament.HubId, [request.UserId.Value]);
+
+                var member = new TournamentTeamMemberEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TeamId = team.Id,
+                    UserId = request.UserId,
+                    JoinedAt = DateTime.UtcNow,
+                    // Lineup first, bench afterwards — see JoinsAsReserve.
+                    IsReserve = JoinsAsReserve(tournament, team.Members.Count(m => !m.IsReserve))
+                };
+
+                await this.AppUnitOfWork.TournamentTeamMemberRepository.AddEntity(member, this.UserContextReader);
+
+                request.Status = JoinRequestStatus.Approved;
+                await this.AppUnitOfWork.TeamJoinRequestRepository.UpdateEntity(request, this.UserContextReader);
+
+                await this.SaveAsync();
+                return (request, team, tournament, member);
+            });
+
+            await InvalidateCache(tournamentId);
 
             // Captain's pending-requests badge drops; tell the approved player.
             await this.badgeService.PushAsync(user.UserId);
@@ -434,16 +429,24 @@ namespace GameHubz.Logic.Services
         {
             var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
-            var request = await this.AppUnitOfWork.TeamJoinRequestRepository.GetByIdWithTeam(requestId);
-            if (request == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.RequestNotFound"]);
+            Guid tournamentId = await this.GetTournamentOfRequest(requestId, user.UserId, "BusinessRule.OnlyCaptainReject");
 
-            if (request.Team!.CaptainUserId != user.UserId)
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyCaptainReject"]);
+            // Under the same lock as the approval: a rejection that arrives after it would mark a
+            // player who is on the roster as rejected.
+            var request = await TournamentRoster.WithEntryLocksAsync(this, tournamentId, async () =>
+            {
+                var request = await this.AppUnitOfWork.TeamJoinRequestRepository.GetByIdWithTeam(requestId);
+                if (request?.Team == null)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.RequestNotFound"]);
 
-            request.Status = JoinRequestStatus.Rejected;
-            await this.AppUnitOfWork.TeamJoinRequestRepository.UpdateEntity(request, this.UserContextReader);
+                if (request.Status != JoinRequestStatus.Pending)
+                    throw new BusinessRuleException(this.LocalizationService["BusinessRule.RequestNoLongerPending"]);
 
-            await this.SaveAsync();
+                request.Status = JoinRequestStatus.Rejected;
+                await this.AppUnitOfWork.TeamJoinRequestRepository.UpdateEntity(request, this.UserContextReader);
+                await this.SaveAsync();
+                return request;
+            });
 
             // Captain's pending-requests badge drops; tell the player their request was declined.
             await this.badgeService.PushAsync(user.UserId);
@@ -767,6 +770,63 @@ namespace GameHubz.Logic.Services
 
             promoted.IsReserve = false;
             await this.AppUnitOfWork.TournamentTeamMemberRepository.UpdateEntity(promoted, this.UserContextReader);
+        }
+
+        /// <summary>
+        /// Who may take a place in this team, by joining it or by asking its captain. A bench can still be
+        /// filled while the tournament runs; once it is over the roster is what the results are credited to.
+        /// </summary>
+        private void EnsureCanEnterTeam(TeamJoinData data, bool byRequest)
+        {
+            this.EnsureRosterOpen(data.TournamentStatus);
+
+            // The direct join route must not bypass the captain's approval setting.
+            if (data.RequiresApproval != byRequest)
+                throw new BusinessRuleException(this.LocalizationService[byRequest
+                    ? "BusinessRule.TeamIsPublicUseJoin"
+                    : "BusinessRule.TeamRequiresJoinRequest"]);
+
+            if (!data.TeamSize.HasValue)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamSizeNotConfigured"]);
+
+            // Capacity is the lineup plus whatever bench the organizer granted, so a team with a
+            // full lineup still has room while it has empty bench slots.
+            if (data.CurrentMemberCount >= data.RosterCapacity)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TeamFull"]);
+
+            if (data.UserAlreadyInTournament)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserAlreadyInATeam"]);
+        }
+
+        private void EnsureRosterOpen(TournamentStatus status)
+        {
+            if (status is TournamentStatus.Completed or TournamentStatus.Cancelled or TournamentStatus.Deleted)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentClosedLineup"]);
+        }
+
+        private async Task EnsureNotInATeam(Guid userId, Guid tournamentId)
+        {
+            if (await this.AppUnitOfWork.TournamentTeamMemberRepository.ExistsInTournament(userId, tournamentId))
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.UserAlreadyInATeam"]);
+        }
+
+        private async Task EnsureNoPendingRequest(Guid teamId, Guid userId)
+        {
+            if (await this.AppUnitOfWork.TeamJoinRequestRepository.HasPendingRequest(teamId, userId))
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.PendingRequestForTeam"]);
+        }
+
+        /// <summary>The tournament to lock for a join request; only the team's captain gets this far.</summary>
+        private async Task<Guid> GetTournamentOfRequest(Guid requestId, Guid callerId, string onlyCaptainMessage)
+        {
+            var request = await this.AppUnitOfWork.TeamJoinRequestRepository.GetByIdWithTeam(requestId);
+            if (request?.Team?.TournamentId is not Guid tournamentId)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RequestNotFound"]);
+
+            if (request.Team.CaptainUserId != callerId)
+                throw new BusinessRuleException(this.LocalizationService[onlyCaptainMessage]);
+
+            return tournamentId;
         }
 
         private async Task EnsurePrivateTeamAccess(Guid tournamentId, string? joinCode, Guid userId)
