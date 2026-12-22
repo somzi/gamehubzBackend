@@ -566,6 +566,7 @@ namespace GameHubz.Logic.Test.Services
             public Task SetAsync<T>(string key, T value, TimeSpan? expiry = null) => throw new InvalidOperationException("cache down");
             public Task RemoveAsync(string key) => throw new InvalidOperationException("cache down");
             public Task RemoveByPatternAsync(string pattern) => throw new InvalidOperationException("cache down");
+            public Task<string?> GetRemovalStampAsync(string pattern) => throw new InvalidOperationException("cache down");
             public Task<long> IncrementAsync(string key, TimeSpan window) => throw new InvalidOperationException("cache down");
             public Task DecrementCounterAsync(string key) => throw new InvalidOperationException("cache down");
             public Task<long> GetCounterAsync(string key) => throw new InvalidOperationException("cache down");

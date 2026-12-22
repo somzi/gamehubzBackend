@@ -263,10 +263,15 @@ namespace GameHubz.Api.BackgroundTasks
                     t.Name,
                     HubId = t.HubId!.Value,
                     t.IsExclusive,
+                    t.Region,
+                    t.Countries,
+                    IsFull = t.MaxPlayers != null && t.TournamentParticipants!.Count >= t.MaxPlayers,
                 })
                 .ToListAsync(ct);
 
-            foreach (var tournament in due)
+            // No place to register for. Left unmarked: if one frees up before the deadline, the next
+            // tick still sends the reminder.
+            foreach (var tournament in due.Where(t => !t.IsFull))
             {
                 if (ct.IsCancellationRequested) return;
 
@@ -315,8 +320,16 @@ namespace GameHubz.Api.BackgroundTasks
                         var targets = await context.Set<UserEntity>()
                             .AsNoTracking()
                             .Where(u => targetIds.Contains(u.Id!.Value) && u.IsActive)
-                            .Select(u => new { Id = u.Id!.Value, u.PushToken, u.Language, u.DiscordUserId, u.DiscordDmEnabled })
+                            .Select(u => new { Id = u.Id!.Value, u.PushToken, u.Language, u.DiscordUserId, u.DiscordDmEnabled, u.Country, u.Region })
                             .ToListAsync(ct);
+
+                        // Mirrors TournamentRegistrationService.IsEligibleToJoin: whoever a sign-up would
+                        // refuse is not told to hurry up with one.
+                        targets = targets
+                            .Where(u => tournament.Countries is { Count: > 0 }
+                                ? !string.IsNullOrEmpty(u.Country) && tournament.Countries.Contains(u.Country)
+                                : tournament.Region == RegionType.GLOBAL || tournament.Region == u.Region)
+                            .ToList();
 
                         var recipients = targets
                             .Select(t => PushRecipient.ForUser(t.Id, t.PushToken, t.Language))

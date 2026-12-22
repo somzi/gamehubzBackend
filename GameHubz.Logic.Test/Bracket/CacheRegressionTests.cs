@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 
 using Microsoft.EntityFrameworkCore;
@@ -51,6 +52,41 @@ namespace GameHubz.Logic.Test.Bracket
                 Assert.That(actualEnglishV3.Name, Is.EqualTo("English v3"));
             });
         }
+
+        [TestCase("v1", "bracket:")]
+        [TestCase("v2", "bracket:")]
+        [TestCase("v3", "bracket:v3:")]
+        [TestCase("standings", "league_standings:")]
+        public async Task ResultSavedWhileThePageIsBuilt_IsNotHiddenByTheOlderCopy(string view, string keyPrefix)
+        {
+            var h = new BracketTestHarness(useSqlite: true);
+            var tid = await h.SeedSoloTournamentAsync(TournamentFormat.League, 4);
+            await h.NewService().GenerateLeagueTournament(tid);
+            var match = h.Matches(tid).First(m => m.RoundNumber == 1);
+
+            async Task<int> PlayedAsync() => view switch
+            {
+                "standings" => (await h.NewService().GetLeagueStandings(tid)).Sum(s => s.MatchesPlayed),
+                "v1" => Played(await h.NewService().GetTournamentStructure(tid)),
+                "v2" => Played(await h.NewService().GetTournamentStructureV2(tid)),
+                _ => Played(await h.NewService().GetTournamentStructureV3(tid)),
+            };
+
+            h.Cache.BeforeSetOf = (keyPrefix, () => h.NewService().UpdateMatchResult(
+                new MatchResultDto { MatchId = match.Id!.Value, TournamentId = tid, HomeScore = 2, AwayScore = 0 }));
+
+            Assert.That(await PlayedAsync(), Is.Zero, "read before the result was saved");
+            Assert.That(h.Match(match.Id!.Value).Status, Is.EqualTo(MatchStatus.Completed));
+            Assert.That(await PlayedAsync(), Is.EqualTo(2), "one game for each of the two players");
+
+            // Nothing in the way: the page is stored and served from the cache again.
+            int stored = h.Cache.SetCount;
+            await PlayedAsync();
+            Assert.That(h.Cache.SetCount, Is.EqualTo(stored));
+        }
+
+        private static int Played(TournamentStructureDto structure) =>
+            structure.Stages.Single().Groups!.Single().Standings!.Sum(s => s.MatchesPlayed);
 
         [Test]
         public async Task PdfCache_IsPartitionedByLanguage_AndScheduleVariant()

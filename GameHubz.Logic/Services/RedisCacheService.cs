@@ -99,11 +99,22 @@ namespace GameHubz.Logic.Services
             await _multiplexer.GetDatabase().KeyDeleteAsync(InstanceName + key);
         }
 
+        // Longer than anything takes to build; an expired stamp only costs one skipped store.
+        private static readonly TimeSpan RemovalStampLifetime = TimeSpan.FromMinutes(10);
+
+        private static string RemovalStampKey(string pattern) => $"removed:{pattern}";
+
+        public Task<string?> GetRemovalStampAsync(string pattern) => _cache.GetStringAsync(RemovalStampKey(pattern));
+
         // SCAN-based pattern delete. We iterate every (non-replica) endpoint to cover cluster
         // setups, collect matching keys, then batch-delete in one round-trip per server. SCAN
         // is non-blocking on the Redis side; safe to use during normal operation.
         public async Task RemoveByPatternAsync(string pattern)
         {
+            // Before the delete: see CacheServiceExtensions.SetUnlessRemovedAsync.
+            await _cache.SetStringAsync(RemovalStampKey(pattern), Guid.NewGuid().ToString("N"),
+                new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = RemovalStampLifetime });
+
             string prefixedPattern = InstanceName + pattern;
             var db = _multiplexer.GetDatabase();
 

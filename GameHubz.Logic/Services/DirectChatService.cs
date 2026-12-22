@@ -90,7 +90,18 @@ namespace GameHubz.Logic.Services
                 var (a, b) = SocialPair.Normalize(user.UserId, otherUserId);
                 chat = new DirectChatEntity { UserAId = a, UserBId = b };
                 await this.AppUnitOfWork.DirectChatRepository.AddEntity(chat, this.UserContextReader);
-                await this.SaveAsync();
+                try
+                {
+                    await this.SaveAsync();
+                }
+                catch (Exception ex) when (TournamentInviteService.IsUniqueViolation(ex))
+                {
+                    // A double tap, or the other player opening the same chat: one of the two created it.
+                    await this.AppUnitOfWork.DirectChatRepository.DetachEntity(chat);
+                    var opened = await this.AppUnitOfWork.DirectChatRepository.Find(user.UserId, otherUserId);
+                    if (opened == null) throw;
+                    chat = opened;
+                }
 
                 // A new chat row was created — both participants' cached chat lists are stale.
                 await this.cacheService.RemoveAsync($"direct_chats:{user.UserId}");
@@ -130,8 +141,7 @@ namespace GameHubz.Logic.Services
         {
             var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
-            if (string.IsNullOrWhiteSpace(content))
-                throw new BusinessRuleException(this.LocalizationService["BusinessRule.MessageEmpty"]);
+            ChatMessageRules.EnsureValid(content, this.LocalizationService);
 
             var chat = await this.AppUnitOfWork.DirectChatRepository.GetByIdForUser(chatId, user.UserId);
             if (chat == null)

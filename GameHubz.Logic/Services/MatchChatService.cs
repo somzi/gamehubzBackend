@@ -56,6 +56,8 @@ namespace GameHubz.Logic.Services
 
         public async Task<ChatMessageDto> SendMessage(Guid matchId, string content)
         {
+            ChatMessageRules.EnsureValid(content, this.LocalizationService);
+
             var user = await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull();
 
             var match = await this.AppUnitOfWork.MatchRepository.GetWithParticipants(matchId);
@@ -150,6 +152,8 @@ namespace GameHubz.Logic.Services
 
             if (recipientIds.Count == 0) return;
 
+            string pushBody = ChatMessageRules.ForPush(content);
+
             var tournamentId = match.TournamentId.ToString();
 
             foreach (var recipientId in recipientIds)
@@ -177,7 +181,7 @@ namespace GameHubz.Logic.Services
                             await notificationService.SendToOneAsync(
                                 token,
                                 user.Username,
-                                content,
+                                pushBody,
                                 new
                                 {
                                     type = "matchMessage",

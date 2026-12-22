@@ -294,6 +294,48 @@ namespace GameHubz.Logic.Test.Services
             discord.Verify(d => d.SendDmAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Guid?>()), Times.Once);
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task RegistrationReminder_ReachesOnlyThoseWhoCanStillSignUp(bool byCountry)
+        {
+            match.Status = MatchStatus.Completed;
+            var role = new UserRoleEntity { Id = Guid.NewGuid() };
+            var hub = match.Tournament!.Hub!;
+            UserEntity Member(string name, RegionType region, string? country)
+            {
+                var user = new UserEntity { Id = Guid.NewGuid(), Username = name, UserRole = role, Region = region, Country = country };
+                context.Add(new UserHubEntity { Id = Guid.NewGuid(), Hub = hub, User = user });
+                return user;
+            }
+
+            var serbia = Member("serbia", RegionType.EUROPE, "RS");
+            var poland = Member("poland", RegionType.EUROPE, "PL");
+            Member("nowhere", RegionType.GLOBAL, null);
+            var cup = new TournamentEntity
+            {
+                Id = Guid.NewGuid(), Hub = hub, Name = "Cup", Status = TournamentStatus.RegistrationOpen,
+                RegistrationDeadline = DateTime.UtcNow.AddMinutes(5), Region = RegionType.EUROPE,
+                Countries = byCountry ? ["RS"] : null, MaxPlayers = 1,
+            };
+            var entrant = new TournamentParticipantEntity { Id = Guid.NewGuid(), Tournament = cup, User = away };
+            context.AddRange(cup, entrant);
+            await context.SaveChangesAsync();
+            var told = new List<Guid?>();
+            notifications.Setup(n => n.SendLocalizedToManyAsync(It.IsAny<IEnumerable<PushRecipient>>(),
+                    It.IsAny<PushText>(), It.IsAny<PushText>(), It.IsAny<object>()))
+                .Callback((IEnumerable<PushRecipient> r, PushText _, PushText _, object? _) => told.AddRange(r.Select(x => x.UserId)))
+                .Returns(Task.CompletedTask);
+
+            await RunAsync();
+            Assert.That(told, Is.Empty, "no place left");
+
+            context.Remove(entrant);
+            await context.SaveChangesAsync();
+            await RunAsync();
+            await RunAsync();
+            Assert.That(told, Is.EquivalentTo(byCountry ? new[] { serbia.Id } : new[] { serbia.Id, poland.Id }), "once, and only to the eligible");
+        }
+
         private async Task RunAsync()
         {
             await runner.RunAsync(CancellationToken.None);

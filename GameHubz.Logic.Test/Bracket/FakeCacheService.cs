@@ -32,11 +32,19 @@ namespace GameHubz.Logic.Test.Bracket
             return Task.FromResult<T?>(default);
         }
 
-        public Task SetAsync<T>(string key, T value, TimeSpan? expiry = null)
+        /// <summary>Runs once, right before a key with this prefix is stored: what another request does at that moment.</summary>
+        public (string Prefix, Func<Task> Run)? BeforeSetOf { get; set; }
+
+        public async Task SetAsync<T>(string key, T value, TimeSpan? expiry = null)
         {
+            if (BeforeSetOf is { } hook && key.StartsWith(hook.Prefix, StringComparison.Ordinal))
+            {
+                BeforeSetOf = null;
+                await hook.Run();
+            }
+
             store[key] = value;
             SetCount++;
-            return Task.CompletedTask;
         }
 
         public Task RemoveAsync(string key)
@@ -77,6 +85,12 @@ namespace GameHubz.Logic.Test.Bracket
         {
             store.Remove(key);
             return Task.CompletedTask;
+        }
+
+        public Task<string?> GetRemovalStampAsync(string pattern)
+        {
+            int removals = removedPatterns.Count(p => p == pattern);
+            return Task.FromResult(removals == 0 ? null : removals.ToString());
         }
 
         public Task RemoveByPatternAsync(string pattern)

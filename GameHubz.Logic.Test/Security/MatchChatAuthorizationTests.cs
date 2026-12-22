@@ -6,6 +6,8 @@ using System.Threading.Tasks;
 using FluentValidation;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
 using NUnit.Framework;
@@ -140,6 +142,33 @@ namespace GameHubz.Logic.Test.Security
             Assert.ThrowsAsync<UnauthorizedAccessToServiceException>(() => service.SendMessage(MatchId, "Hello"));
         }
 
+        [TestCase(null)]
+        [TestCase("   ")]
+        public void EmptyMessage_IsRefused(string? content)
+        {
+            var (service, _, _) = BuildService(null, MatchStatus.Pending);
+            var error = Assert.ThrowsAsync<BusinessRuleException>(() => service.SendMessage(MatchId, content!));
+            Assert.That(error!.Message, Is.EqualTo(new LocalizationServiceFactory().CreateService()["BusinessRule.MessageEmpty"]));
+        }
+
+        [Test]
+        public async Task TooLongMessage_IsRefused_AndALongOneStaysWholeInTheChatButNotInThePush()
+        {
+            var pushed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var notifications = new Mock<INotificationService>();
+            notifications.Setup(n => n.SendToOneAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<object>()))
+                .Callback((string _, string _, string body, object _) => pushed.TrySetResult(body))
+                .Returns(Task.CompletedTask);
+            var (service, _, _) = BuildService(null, MatchStatus.Pending, notifications: notifications.Object);
+
+            var error = Assert.ThrowsAsync<BusinessRuleException>(() => service.SendMessage(MatchId, new string('a', 4001)));
+            Assert.That(error!.Message, Does.Contain("4000"));
+
+            var message = await service.SendMessage(MatchId, new string('a', 4000));
+            Assert.That(message.Content, Has.Length.EqualTo(4000));
+            Assert.That(await pushed.Task.WaitAsync(TimeSpan.FromSeconds(10)), Is.EqualTo(new string('a', 497) + "..."));
+        }
+
         private static readonly Guid MatchId = Guid.Parse("10ed9e3f-5aee-4eeb-8172-1f66ddd8014d");
 
         private static (MatchChatService Service, Guid HomeUserId, Guid TournamentId) BuildService(
@@ -150,7 +179,8 @@ namespace GameHubz.Logic.Test.Security
             bool canManageTournament = false,
             bool availabilitySet = false,
             bool adminHelpRequested = false,
-            bool tournamentCompleted = false)
+            bool tournamentCompleted = false,
+            INotificationService? notifications = null)
         {
             var tournamentId = Guid.NewGuid();
             var homeParticipantId = Guid.NewGuid();
@@ -201,6 +231,12 @@ namespace GameHubz.Logic.Test.Security
                 ScheduledOutsideAppByUserId = status == MatchStatus.Scheduled ? effectiveCallerId : null,
                 IsDeleted = false,
             });
+            if (notifications != null)
+            {
+                var role = new UserRoleEntity { Id = Guid.NewGuid(), SystemName = "User", DisplayName = "User" };
+                context.Add(new UserEntity { Id = awayUserId, Username = "away", UserRole = role, PushToken = "away-token", DiscordDmEnabled = false });
+            }
+
             context.SaveChanges();
 
             var token = new TokenUserInfo
@@ -240,8 +276,10 @@ namespace GameHubz.Logic.Test.Security
                 serviceFunctions: null!,
                 userContext.Object,
                 hub.Object,
-                notificationService: null!,
-                badgeService: null!,
+                notifications!,
+                notifications == null ? null! : new BadgeService(factory, userContext.Object, localization,
+                    new Mock<IHubContext<UserHub>>().Object,
+                    new BadgeRefreshQueue(new Mock<IServiceScopeFactory>().Object, NullLogger<BadgeRefreshQueue>.Instance)),
                 tournamentAuth,
                 discordDmService: null!,
                 cache,

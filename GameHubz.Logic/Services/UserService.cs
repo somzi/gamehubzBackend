@@ -264,9 +264,9 @@ namespace GameHubz.Logic.Services
 
             await this.AppUnitOfWork.UserHubRepository.AddEntity(entity, UserContextReader);
 
-            await cacheService.RemoveAsync($"user_hubs_list:{userId}");
-
             await this.SaveAsync();
+
+            await cacheService.RemoveAsync($"user_hubs_list:{userId}");
         }
 
         public async Task<TournamentPagedResponse> GetTournamentsPaged(Guid id, UserTournamentRequest request)

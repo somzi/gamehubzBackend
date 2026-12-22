@@ -12,6 +12,12 @@
         // Use only with bounded key families — patterns that match thousands of keys are slow.
         Task RemoveByPatternAsync(string pattern);
 
+        /// <summary>
+        /// Changes with every <see cref="RemoveByPatternAsync"/> of exactly this pattern; null when there
+        /// was none lately. Lets a reader notice that what it read was invalidated while it was reading.
+        /// </summary>
+        Task<string?> GetRemovalStampAsync(string pattern);
+
         // Atomic counter for abuse throttling (failed logins, reset-code sends). Returns the value
         // AFTER this increment. The window TTL is applied once, when the key is first created, so
         // the window runs from the first hit instead of sliding forward with every attempt.

@@ -60,6 +60,8 @@ namespace GameHubz.Logic.Services
             // The cached payload carries localized round names, so the language is part of its identity.
             string cacheKey = $"bracket:{tournamentId}:{this.LocalizationService.CurrentLanguage}";
             var cachedBracket = await cacheService.GetAsync<TournamentStructureDto>(cacheKey);
+            string cachePattern = $"bracket:{tournamentId}:*";
+            string? cacheStamp = cachedBracket == null ? await cacheService.GetRemovalStampAsync(cachePattern) : null;
 
             var tournament = cachedBracket == null
                             ? await this.AppUnitOfWork.TournamentRepository.GetWithFullDetails(tournamentId)
@@ -78,7 +80,7 @@ namespace GameHubz.Logic.Services
                 return cachedBracket;
             }
 
-            var response = await BuildStructureResponse(tournament!, currentUserId, isPrivileged, cacheKey);
+            var response = await BuildStructureResponse(tournament!, currentUserId, isPrivileged, cacheKey, cachePattern, cacheStamp);
 
             // Patch CanRevert after caching so the cached copy stays user-agnostic
             PatchCanRevert(response, currentUserId, isPrivileged);
@@ -99,6 +101,8 @@ namespace GameHubz.Logic.Services
             // The cached payload carries localized round names, so the language is part of its identity.
             string cacheKey = $"bracket:{tournamentId}:{this.LocalizationService.CurrentLanguage}";
             var cachedBracket = await cacheService.GetAsync<TournamentStructureDto>(cacheKey);
+            string cachePattern = $"bracket:{tournamentId}:*";
+            string? cacheStamp = cachedBracket == null ? await cacheService.GetRemovalStampAsync(cachePattern) : null;
 
             var tournament = cachedBracket == null
                             ? await this.AppUnitOfWork.TournamentRepository.GetWithFullDetails(tournamentId)
@@ -117,7 +121,7 @@ namespace GameHubz.Logic.Services
                 return cachedBracket;
             }
 
-            var response = await BuildStructureResponse(tournament!, currentUserId, canManage, cacheKey);
+            var response = await BuildStructureResponse(tournament!, currentUserId, canManage, cacheKey, cachePattern, cacheStamp);
 
             PatchCanRevert(response, currentUserId, canManage);
             response.CanManage = canManage;
@@ -140,6 +144,8 @@ namespace GameHubz.Logic.Services
             // The cached payload carries localized round names, so the language is part of its identity.
             string cacheKey = $"bracket:v3:{tournamentId}:{this.LocalizationService.CurrentLanguage}";
             var cachedBracket = await cacheService.GetAsync<TournamentStructureDto>(cacheKey);
+            string cachePattern = $"bracket:v3:{tournamentId}:*";
+            string? cacheStamp = cachedBracket == null ? await cacheService.GetRemovalStampAsync(cachePattern) : null;
 
             var tournament = cachedBracket == null
                             ? await this.AppUnitOfWork.TournamentRepository.GetWithFullDetails(tournamentId)
@@ -158,7 +164,7 @@ namespace GameHubz.Logic.Services
                 return cachedBracket;
             }
 
-            var response = await BuildStructureResponse(tournament!, currentUserId, canManage, cacheKey, teamGroupMatches: true);
+            var response = await BuildStructureResponse(tournament!, currentUserId, canManage, cacheKey, cachePattern, cacheStamp, teamGroupMatches: true);
 
             PatchCanRevert(response, currentUserId, canManage);
             response.CanManage = canManage;
@@ -167,7 +173,8 @@ namespace GameHubz.Logic.Services
         }
 
         private async Task<TournamentStructureDto> BuildStructureResponse(
-            TournamentEntity tournament, Guid currentUserId, bool isPrivileged, string cacheKey, bool teamGroupMatches = false)
+            TournamentEntity tournament, Guid currentUserId, bool isPrivileged,
+            string cacheKey, string cachePattern, string? cacheStamp, bool teamGroupMatches = false)
         {
             var response = new TournamentStructureDto
             {
@@ -236,7 +243,7 @@ namespace GameHubz.Logic.Services
             ResolveCheckInWindows(response, tournament);
             await MarkExpiredEvidence(response, tournament);
 
-            await cacheService.SetAsync(cacheKey, response, TimeSpan.FromMinutes(5));
+            await cacheService.SetUnlessRemovedAsync(cacheKey, response, TimeSpan.FromMinutes(5), cachePattern, cacheStamp);
 
             return response;
         }
@@ -5247,6 +5254,10 @@ namespace GameHubz.Logic.Services
             var cached = await cacheService.GetAsync<List<LeagueStandingDto>>(cacheKey);
             if (cached != null) return cached;
 
+            // The bracket's stamp stands for the standings too: every write clears the bracket first.
+            string cachePattern = $"bracket:{tournamentId}:*";
+            string? cacheStamp = await cacheService.GetRemovalStampAsync(cachePattern);
+
             var tournament = await this.AppUnitOfWork.TournamentRepository.GetWithParticipents(tournamentId);
             if (tournament == null) throw new BusinessRuleException(this.LocalizationService["BusinessRule.TournamentNotFound"]);
 
@@ -5272,7 +5283,7 @@ namespace GameHubz.Logic.Services
 
             for (int i = 0; i < standings!.Count; i++) standings[i].Position = i + 1;
 
-            await cacheService.SetAsync(cacheKey, standings, TimeSpan.FromMinutes(5));
+            await cacheService.SetUnlessRemovedAsync(cacheKey, standings, TimeSpan.FromMinutes(5), cachePattern, cacheStamp);
 
             return standings;
         }

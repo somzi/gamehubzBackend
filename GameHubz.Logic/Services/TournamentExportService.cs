@@ -115,6 +115,9 @@ namespace GameHubz.Logic.Services
                 return (cached, cachedName);
             }
 
+            string cachePattern = $"pdf:bracket:{tournamentId}:*";
+            string? cacheStamp = await this.cacheService.GetRemovalStampAsync(cachePattern);
+
             var structure = await this.bracketService.GetTournamentStructure(tournamentId);
 
             var document = Document.Create(doc =>
@@ -138,7 +141,7 @@ namespace GameHubz.Logic.Services
             });
 
             var pdf = document.GeneratePdf();
-            await this.cacheService.SetAsync(cacheKey, pdf, TimeSpan.FromMinutes(5));
+            await this.cacheService.SetUnlessRemovedAsync(cacheKey, pdf, TimeSpan.FromMinutes(5), cachePattern, cacheStamp);
             await this.cacheService.SetAsync($"pdf:bracket:name:{tournamentId}", structure.Name, TimeSpan.FromMinutes(5));
             return (pdf, structure.Name);
         }
