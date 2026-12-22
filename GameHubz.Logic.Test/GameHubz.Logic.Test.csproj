@@ -34,6 +34,9 @@
     <None Include="..\GameHubz.DataMigrations\Migration_00104_Backfill_Solo_Match_Players.cs"
           Link="Fixtures\Migration_00104_Backfill_Solo_Match_Players.cs"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\GameHubz.DataMigrations\Migration_00106_Backfill_Double_Walkover_Losses.cs"
+          Link="Fixtures\Migration_00106_Backfill_Double_Walkover_Losses.cs"
+          CopyToOutputDirectory="PreserveNewest" />
     <None Update="appsettings.json">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>

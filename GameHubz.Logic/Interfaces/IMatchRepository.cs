@@ -137,7 +137,7 @@
         // saves-then-reloads in a loop, so it must drop prior instances to avoid identity collisions.
         void DetachAll();
 
-        Task<List<GroupMatchStatsRow>> GetCompletedSoloMatchStatsForGroup(Guid stageId, Guid? groupId, Guid? excludeMatchId);
+        Task<List<GroupMatchStatsRow>> GetSettledSoloMatchStatsForGroup(Guid stageId, Guid? groupId, Guid? excludeMatchId);
 
         // Tracked for field-level edits. Read only while holding this tournament's advancement lock.
         Task<List<MatchEntity>> GetRoundForUpdate(Guid tournamentId, int roundNumber, Guid? stageId);
