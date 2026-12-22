@@ -339,4 +339,7 @@
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>This match already has a recorded or proposed result. Resolve it before making changes.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Players and teams can only be removed before the tournament starts and while it is still open for changes.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>The match format changed. Refresh and try again.</value></data>
+  <data name="BusinessRule.LockSwissBracketDrawn" xml:space="preserve">
+    <value>The knockout bracket was already drawn from the Swiss standings. Reset the bracket before changing a Swiss result.</value>
+  </data>
 </root>

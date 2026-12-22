@@ -339,4 +339,7 @@
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Ten mecz ma już zapisany lub zgłoszony wynik. Rozstrzygnij go przed wprowadzeniem zmian.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Graczy i drużyny można usunąć tylko przed rozpoczęciem turnieju, gdy zmiany są jeszcze dozwolone.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>Format meczu się zmienił. Odśwież i spróbuj ponownie.</value></data>
+  <data name="BusinessRule.LockSwissBracketDrawn" xml:space="preserve">
+    <value>Drabinka pucharowa została już rozlosowana na podstawie tabeli systemu szwajcarskiego. Zresetuj drabinkę, zanim zmienisz wynik z tej fazy.</value>
+  </data>
 </root>

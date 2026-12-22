@@ -339,4 +339,7 @@
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Meč već ima upisan ili predložen rezultat. Prvo razrešite rezultat.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Igrače i timove možete ukloniti samo pre početka turnira, dok su izmene dozvoljene.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>Format meča je promenjen. Osveži i pokušaj ponovo.</value></data>
+  <data name="BusinessRule.LockSwissBracketDrawn" xml:space="preserve">
+    <value>Žreb je već izvučen na osnovu švajcarske tabele. Resetuj žreb pre nego što promeniš rezultat iz švajcarske faze.</value>
+  </data>
 </root>

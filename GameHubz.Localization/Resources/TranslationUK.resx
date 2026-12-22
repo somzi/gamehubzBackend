@@ -339,4 +339,7 @@
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Для цього матчу вже записано або запропоновано результат. Спочатку вирішіть питання з результатом.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Видаляти гравців і команди можна лише до початку турніру, поки дозволено зміни.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>Формат матчу змінився. Оновіть сторінку та спробуйте ще раз.</value></data>
+  <data name="BusinessRule.LockSwissBracketDrawn" xml:space="preserve">
+    <value>Сітку плей-оф уже складено за таблицею швейцарської системи. Скиньте сітку, перш ніж змінювати результат цього етапу.</value>
+  </data>
 </root>

@@ -403,7 +403,7 @@ namespace GameHubz.Logic.Services
                 await EnsureTournamentStillRunningAsync(tournamentId);
                 var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(tournamentId);
                 var groupStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 1);
-                if (groupStage?.Type != StageType.GroupStage)
+                if (groupStage?.Type != StageType.GroupStage && groupStage?.Type != StageType.Swiss)
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoGroupStageNoBracket"]);
 
                 var knockoutStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 2);
@@ -429,10 +429,13 @@ namespace GameHubz.Logic.Services
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffDrawBracket"]);
 
             var groupStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 1);
-            if (groupStage == null || groupStage.Type != StageType.GroupStage)
+            if (groupStage == null || (groupStage.Type != StageType.GroupStage && groupStage.Type != StageType.Swiss))
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoGroupStageToDrawFrom"]);
 
             var knockoutStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 2);
+            // A plain Swiss tournament ends on its standings: there is nothing to draw.
+            if (knockoutStage == null && groupStage.Type == StageType.Swiss)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.NoKnockoutStage"]);
             if (knockoutStage != null && await this.AppUnitOfWork.MatchRepository.HasMatchesForStage(knockoutStage.Id!.Value))
                 throw new BusinessRuleException(this.LocalizationService["BusinessRule.BracketAlreadyDrawn"]);
 
@@ -441,7 +444,16 @@ namespace GameHubz.Logic.Services
             await this.AppUnitOfWork.TournamentRepository.AcquireAdvancementLock(tournamentId);
             try
             {
-                await CheckAndAdvanceGroupStage(tournamentId, groupStage.Id!.Value);
+                if (groupStage.Type == StageType.Swiss)
+                {
+                    var last = (await this.AppUnitOfWork.MatchRepository.GetByStageId(groupStage.Id!.Value))
+                        .MaxBy(m => m.RoundNumber ?? 1);
+                    if (last != null) await CheckAndAdvanceSwissStage(last);
+                }
+                else
+                {
+                    await CheckAndAdvanceGroupStage(tournamentId, groupStage.Id!.Value);
+                }
             }
             finally
             {
@@ -726,9 +738,17 @@ namespace GameHubz.Logic.Services
         {
             var stageIds = new List<Guid> { knockoutStage.Id!.Value };
 
+            // A Swiss play-in comes before the bracket it feeds; both come out of the same standings.
+            if (knockoutStage.Type == StageType.PlayIn)
+            {
+                var bracket = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, knockoutStage.Order + 1);
+                if (bracket != null)
+                    stageIds.AddRange(await KnockoutStageIdsAsync(tournamentId, bracket));
+            }
+
             if (knockoutStage.Type == StageType.DoubleEliminationWinnersBracket)
             {
-                var lbStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 3);
+                var lbStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, knockoutStage.Order + 1);
                 if (lbStage != null && lbStage.Type == StageType.DoubleEliminationLosersBracket)
                     stageIds.Add(lbStage.Id!.Value);
             }
@@ -2801,6 +2821,7 @@ namespace GameHubz.Logic.Services
                 if (current.Status != match.Status || current.WinnerParticipantId != match.WinnerParticipantId
                     || current.ProposedByUserId != match.ProposedByUserId)
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
+                await EnsureInheritedFormatUnchangedAsync(match, series);
 
                 var (nextMatch, loserBracketMatch) = await LoadDownstreamRefsAsync(match);
                 if (match.Status == MatchStatus.Completed)
@@ -2822,7 +2843,7 @@ namespace GameHubz.Logic.Services
                         // Default (and every existing client): refuse, naming the downstream match to revert
                         // first. Opt-in cascade reverts that chain automatically (owner/admin only, solo
                         // brackets only) so the winner-changing edit can go through.
-                        if (!cascade || match.TournamentStage?.Type == StageType.GroupStage)
+                        if (!cascade || FeedsDrawByStandings(match.TournamentStage?.Type))
                             throw new BusinessRuleException(lockReason);
                         if (!isPrivileged)
                             throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffChangeResultDownstream"]);
@@ -2895,6 +2916,9 @@ namespace GameHubz.Logic.Services
 
             public required int? TiebreakBestOf { get; init; }
 
+            /// <summary>What the outcome was decided by.</summary>
+            public required TeamWinCondition Condition { get; init; }
+
             /// <summary>
             /// False for legacy single-score submissions. v1 clients cannot render
             /// <see cref="MatchStatus.TieBreakRequired"/>, so a level knockout result from them keeps
@@ -2944,6 +2968,7 @@ namespace GameHubz.Logic.Services
                     Outcome = SeriesEvaluator.Evaluate(single, condition, 1, null),
                     BestOf = 1,
                     TiebreakBestOf = tiebreakBestOf,
+                    Condition = condition,
                     AllowsTieBreak = false,
                 };
             }
@@ -2957,6 +2982,7 @@ namespace GameHubz.Logic.Services
                 Outcome = SeriesEvaluator.ValidateAndEvaluate(submittedGames, condition, bestOf, tiebreakBestOf, localization),
                 BestOf = bestOf,
                 TiebreakBestOf = tiebreakBestOf,
+                Condition = condition,
                 AllowsTieBreak = true,
             };
         }
@@ -3152,6 +3178,20 @@ namespace GameHubz.Logic.Services
         }
 
         /// <summary>
+        /// Second half of the format check in <see cref="EnsureParticipantsUnchangedAsync"/>: a match
+        /// without its own Best-of plays the tournament's, which the organizer can change while a report
+        /// waits for the lock.
+        /// </summary>
+        private async Task EnsureInheritedFormatUnchangedAsync(MatchEntity match, SubmittedSeries series)
+        {
+            var now = await GetWritableResultContext(match.TournamentId);
+            if (SeriesEvaluator.BestOfFor(match, now) != series.BestOf
+                || SeriesEvaluator.TiebreakBestOfFor(match, now) != series.TiebreakBestOf
+                || now.SeriesWinCondition != series.Condition)
+                throw new BusinessRuleException(this.LocalizationService["BusinessRule.RoundFormatChanged"]);
+        }
+
+        /// <summary>
         /// For the organizer's walkover tools, under the advancement lock: a tournament cancelled (or
         /// deleted) while the request waited takes no more results — closing its last match would
         /// otherwise finish it as Completed. Result reports get the same check from
@@ -3265,7 +3305,7 @@ namespace GameHubz.Logic.Services
                     // Default (and every existing client): refuse, naming the downstream match to revert
                     // first. Opt-in cascade reverts that whole chain automatically (owner/admin only, solo
                     // brackets only) so this result can then be deleted.
-                    if (!cascade || match.TournamentStage?.Type == StageType.GroupStage)
+                    if (!cascade || FeedsDrawByStandings(match.TournamentStage?.Type))
                         throw new BusinessRuleException(lockReason);
                     if (!isPrivileged)
                         throw new BusinessRuleException(this.LocalizationService["BusinessRule.OnlyStaffDeleteResultDownstream"]);
@@ -3427,16 +3467,20 @@ namespace GameHubz.Logic.Services
         // something downstream has already progressed (next round, third-place play-off, or the
         // loser-bracket match its loser dropped into); null when it is safe. <paramref name="forEdit"/>
         // only varies the wording so the existing edit vs delete messages stay byte-identical.
-        // True once the knockout bracket fed by a group stage has been drawn (its matches exist).
-        // Group results feed that bracket through the standings, not a Next* link, so reverting or
+        // True once the bracket (or the play-in) fed by a group or Swiss stage has been drawn (its matches exist).
+        // These results feed that bracket through the standings, not a Next* link, so reverting or
         // editing one after the draw would desync the seeding — callers lock the result until reset.
         private async Task<bool> GroupKnockoutAlreadyDrawnAsync(Guid tournamentId)
         {
             var knockoutStage = await this.AppUnitOfWork.TournamentStageRepository.GetByOrder(tournamentId, 2);
             return knockoutStage != null
-                && (knockoutStage.Type == StageType.SingleEliminationBracket || knockoutStage.Type == StageType.DoubleEliminationWinnersBracket)
+                && (knockoutStage.Type == StageType.SingleEliminationBracket || knockoutStage.Type == StageType.DoubleEliminationWinnersBracket
+                    || knockoutStage.Type == StageType.PlayIn)
                 && await this.AppUnitOfWork.MatchRepository.HasMatchesForStage(knockoutStage.Id!.Value);
         }
+
+        // Stages whose results reach the bracket only through the standings.
+        private static bool FeedsDrawByStandings(StageType? type) => type == StageType.GroupStage || type == StageType.Swiss;
 
         private async Task<string?> GetDownstreamLockReasonAsync(MatchEntity match, MatchEntity? nextMatch, MatchEntity? loserBracketMatch, bool forEdit)
         {
@@ -3447,8 +3491,10 @@ namespace GameHubz.Logic.Services
             // Group results feed the knockout draw through the standings, not a Next* link, so the
             // checks below never catch them. Once the bracket is drawn, changing a group result would
             // desync the seeding from the standings — lock it until the bracket is reset.
-            if (match.TournamentStage?.Type == StageType.GroupStage && await GroupKnockoutAlreadyDrawnAsync(match.TournamentId))
-                return this.LocalizationService["BusinessRule.LockGroupBracketDrawn"];
+            if (FeedsDrawByStandings(match.TournamentStage?.Type) && await GroupKnockoutAlreadyDrawnAsync(match.TournamentId))
+                return this.LocalizationService[match.TournamentStage!.Type == StageType.Swiss
+                    ? "BusinessRule.LockSwissBracketDrawn"
+                    : "BusinessRule.LockGroupBracketDrawn"];
 
             if (match.TeamMatchId.HasValue)
             {
@@ -4087,6 +4133,7 @@ namespace GameHubz.Logic.Services
                 Outcome = SeriesEvaluator.Evaluate(games, condition, bestOf, tiebreakBestOf),
                 BestOf = bestOf,
                 TiebreakBestOf = tiebreakBestOf,
+                Condition = condition,
                 // A forfeit is decided by definition: there is nothing here that could finish level
                 // and ask for a tiebreak.
                 AllowsTieBreak = false,
@@ -4810,6 +4857,7 @@ namespace GameHubz.Logic.Services
                 if (committed.Status != match.Status
                     && (committed.Status == MatchStatus.TieBreakRequired || match.Status == MatchStatus.TieBreakRequired))
                     throw new BusinessRuleException(this.LocalizationService["BusinessRule.MatchHasRecordedPlay"]);
+                await EnsureInheritedFormatUnchangedAsync(match, series);
 
                 match.ProposedHomeScore = series.HomeScore;
                 match.ProposedAwayScore = series.AwayScore;
@@ -5863,7 +5911,11 @@ namespace GameHubz.Logic.Services
 
             // Re-editing an old result must not pair a new round — later rounds already exist.
             // (Also narrows the race window when the round's last two results land concurrently.)
-            if (stageMatches.Any(m => (m.RoundNumber ?? 1) > completedRound))
+            // The one thing it can still finish is the whole stage: with every round played, the winner
+            // or the draw has to follow the corrected standings.
+            int lastRound = stageMatches.Max(m => m.RoundNumber ?? 1);
+            bool allPlayed = stageMatches.All(m => IsFinished(m.Status));
+            if (lastRound > completedRound && !allPlayed)
                 return;
 
             var participants = completedMatch.TournamentGroupId.HasValue
@@ -5873,6 +5925,12 @@ namespace GameHubz.Logic.Services
             var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(tournamentId);
             int totalRounds = GetSwissTotalRounds(participants.Count, tournament.SwissRoundsCount);
 
+            if (lastRound > completedRound)
+            {
+                if (lastRound < totalRounds) return;
+                completedRound = lastRound;
+            }
+
             // Buchholz from the freshly-resynced participant Points and the full match list of
             // this stage. Shared by the final-round branch (winner / post-stage seeding) and the
             // next-round pairing branch below.
@@ -5880,6 +5938,9 @@ namespace GameHubz.Logic.Services
 
             if (completedRound >= totalRounds)
             {
+                // An earlier result was deleted and is still to be re-entered: the standings are not final.
+                if (!allPlayed) return;
+
                 var (knockoutSize, directBerths) = GetSwissKnockoutConfig(tournament);
                 if (knockoutSize.HasValue)
                     await AdvanceSwissToPostStage(tournament, participants, knockoutSize.Value, directBerths!.Value, opponentPointsSum, stageMatches);
@@ -5933,8 +5994,9 @@ namespace GameHubz.Logic.Services
         /// Swiss rounds are done and a knockout is configured: freezes the final standings into
         /// Seed (1..n) and seeds the next stage — either the play-in round (ranks D+1 .. D+2K
         /// paired best-vs-worst) or, with no play-in, the knockout bracket itself (1 vs N,
-        /// 2 vs N-1, …). Idempotent: once the post stage has matches, later Swiss edits only
-        /// affect the displayed table — same semantics as group-stage edits after the draw.
+        /// 2 vs N-1, …). Idempotent: once the post stage has matches it is never drawn again. Swiss
+        /// results are locked from then on (<see cref="GetDownstreamLockReasonAsync"/>) until the
+        /// bracket is reset, exactly like group results.
         /// </summary>
         private async Task AdvanceSwissToPostStage(
             TournamentEntity tournament,
@@ -6238,7 +6300,8 @@ namespace GameHubz.Logic.Services
 
             // Check if all sub-matches are terminal: played (Completed) or administratively voided
             // (NoShow — a double walkover; contributes nothing to the aggregation).
-            if (!subMatches.All(sm => sm.Status == MatchStatus.Completed || sm.Status == MatchStatus.NoShow))
+            var spareDecider = await FindSpareDeciderAsync(completedSubMatch, teamMatch);
+            if (!subMatches.All(sm => sm == spareDecider || IsFinished(sm.Status)))
                 return;
 
             // Atomic CAS: only one concurrent request can flip Status from Pending to Processing.
@@ -6252,6 +6315,16 @@ namespace GameHubz.Logic.Services
 
             try
             {
+                if (spareDecider != null)
+                {
+                    // Saved together with the finalized tie below. The nominations were for this game
+                    // only: should the tie ever finish level again, the captains choose anew.
+                    teamMatch.SubMatches.Remove(spareDecider);
+                    teamMatch.HomeTeamRepresentativeUserId = null;
+                    teamMatch.AwayTeamRepresentativeUserId = null;
+                    await this.AppUnitOfWork.MatchRepository.HardDeleteEntity(spareDecider);
+                }
+
                 await ProcessTeamMatchResultInner(completedSubMatch, teamMatch);
             }
             catch
@@ -6269,6 +6342,34 @@ namespace GameHubz.Logic.Services
 
                 throw;
             }
+        }
+
+        /// <summary>
+        /// The tie-break game of a knockout tie that no longer needs one: a correction settled the tie
+        /// while the decider was still waiting to be played, and nobody is going to play it. Null while
+        /// the tie is level, and for a decider with anything on it (a report, a verified recording,
+        /// evidence) — that one was played, or is being played, and its result still counts.
+        /// </summary>
+        private async Task<MatchEntity?> FindSpareDeciderAsync(MatchEntity reported, TeamMatchEntity teamMatch)
+        {
+            if (!IsElimination(reported.TournamentStage?.Type)) return null;
+
+            var open = teamMatch.SubMatches.Where(sm => !IsFinished(sm.Status)).ToList();
+            if (open.Count != 1) return null;
+
+            // Same rule the team-match screen tells a decider by (TeamMatchService).
+            var decider = open[0];
+            if ((decider.MatchOrder ?? 0) < (teamMatch.MatchOrder ?? 0) + 1000 || !IsOpenMatch(decider)) return null;
+
+            // An open game has no winner and no goals, so it weighs nothing here.
+            var tournament = await this.AppUnitOfWork.TournamentRepository.GetByIdOrThrowIfNull(teamMatch.TournamentId);
+            if (EvaluateTeamResult(teamMatch, tournament.TeamWinCondition).Winner == null) return null;
+
+            var id = new List<Guid> { decider.Id!.Value };
+            return await this.AppUnitOfWork.MatchEvidenceRepository.AnyForMatches(id, includeSoftDeleted: true)
+                || await this.AppUnitOfWork.MatchResultVerificationRepository.AnyVerifiedForMatches(id)
+                ? null
+                : decider;
         }
 
         private async Task<bool> TeamWinnerUnchangedAsync(MatchEntity match, SubmittedSeries series)
@@ -7956,9 +8057,10 @@ namespace GameHubz.Logic.Services
             // reverting a group result would desync the seeding. Hide revert on group matches so the
             // UI matches the server-side lock (GetDownstreamLockReasonAsync / GetCanRevert).
             bool groupKnockoutDrawn =
-                structure.Stages.Any(s => s.Type == StageType.GroupStage)
+                structure.Stages.Any(s => FeedsDrawByStandings(s.Type))
                 && structure.Stages.Any(s =>
-                    (s.Type == StageType.SingleEliminationBracket || s.Type == StageType.DoubleEliminationWinnersBracket)
+                    (s.Type == StageType.SingleEliminationBracket || s.Type == StageType.DoubleEliminationWinnersBracket
+                        || s.Type == StageType.PlayIn)
                     && (s.Rounds?.Any(r => r.Matches != null && r.Matches.Count > 0) ?? false));
 
             foreach (var match in allMatches)

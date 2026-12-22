@@ -339,4 +339,7 @@
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Esta partida já tem um resultado registrado ou proposto. Resolva-o antes de fazer alterações.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Só é possível remover jogadores e equipes antes do início do torneio e enquanto as alterações forem permitidas.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>O formato da partida mudou. Atualize e tente novamente.</value></data>
+  <data name="BusinessRule.LockSwissBracketDrawn" xml:space="preserve">
+    <value>O chaveamento já foi sorteado a partir da classificação da fase suíça. Redefina o chaveamento antes de alterar um resultado da fase suíça.</value>
+  </data>
 </root>

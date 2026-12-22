@@ -339,4 +339,7 @@
   <data name="BusinessRule.MatchHasRecordedPlay" xml:space="preserve"><value>Este partido ya tiene un resultado registrado o propuesto. Resuélvelo antes de hacer cambios.</value></data>
   <data name="BusinessRule.RosterRemovalClosed" xml:space="preserve"><value>Solo se pueden eliminar jugadores y equipos antes de que comience el torneo y mientras se permitan cambios.</value></data>
   <data name="BusinessRule.RoundFormatChanged" xml:space="preserve"><value>El formato del partido ha cambiado. Actualiza e inténtalo de nuevo.</value></data>
+  <data name="BusinessRule.LockSwissBracketDrawn" xml:space="preserve">
+    <value>El cuadro eliminatorio ya se sorteó según la clasificación del sistema suizo. Reinicia el cuadro antes de cambiar un resultado de la fase suiza.</value>
+  </data>
 </root>
