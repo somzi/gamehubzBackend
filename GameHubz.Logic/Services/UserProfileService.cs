@@ -161,8 +161,7 @@ namespace GameHubz.Logic.Services
 
         public async Task UploadAvatar(IFormFile file)
         {
-            var user = await this.AppUnitOfWork.UserRepository.GetByIdOrThrowIfNull(
-                (await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull()).UserId);
+            var userId = (await this.UserContextReader.GetTokenUserInfoFromContextThrowIfNull()).UserId;
 
             // Keyed by id, not by username. The storage layer strips everything outside
             // [a-zA-Z0-9_-] from a path, so two usernames could land on one folder ("a.b" and
@@ -171,10 +170,13 @@ namespace GameHubz.Logic.Services
             // Avatars uploaded before this stay where they are — AvatarUrl still points at them,
             // and nothing writes to the old name-based folders any more.
             string fileName = $"avatar";
-            string folderPath = $"users/{user!.Id}";
+            string folderPath = $"users/{userId}";
 
             string? url = await storageService.UploadFileAsync(file, folderPath, fileName);
 
+            // Read only now: the upload takes seconds, and saving a row read before it would undo a
+            // profile change made in the meantime.
+            var user = await this.AppUnitOfWork.UserRepository.GetByIdOrThrowIfNull(userId);
             user.AvatarUrl = url;
 
             await this.AppUnitOfWork.UserRepository.UpdateEntity(user, this.UserContextReader);

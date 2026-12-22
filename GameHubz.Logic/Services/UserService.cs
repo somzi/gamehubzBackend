@@ -89,13 +89,23 @@ namespace GameHubz.Logic.Services
 
         public async Task UpdatePushToken(Guid userId, string? pushToken)
         {
-            var user = await this.AppUnitOfWork.UserRepository.GetById(userId)
-                       ?? throw new EntityNotFoundException("User", "UserEntity", this.LocalizationService);
+            // A phone belongs to whoever is signed in on it now. The account that used it before must
+            // let go of the token, or its private notifications keep arriving on someone else's screen.
+            if (string.IsNullOrWhiteSpace(pushToken)) pushToken = null;
 
-            user.PushToken = pushToken;
+            if (!await this.AppUnitOfWork.UserRepository.SetPushTokenAsync(userId, pushToken))
+                throw new EntityNotFoundException("User", "UserEntity", this.LocalizationService);
+        }
 
-            await this.AppUnitOfWork.UserRepository.UpdateEntity(user, this.UserContextReader);
-            await this.SaveAsync();
+        /// <summary>
+        /// Signing out on a phone: its notifications stop. Only for the token of that phone, since the
+        /// player may have signed in on another one in the meantime.
+        /// </summary>
+        public async Task ReleasePushToken(Guid userId, string? pushToken)
+        {
+            if (string.IsNullOrWhiteSpace(pushToken)) return;
+
+            await this.AppUnitOfWork.UserRepository.ReleasePushTokenAsync(userId, pushToken);
         }
 
         /// <summary>
@@ -105,13 +115,8 @@ namespace GameHubz.Logic.Services
         /// </summary>
         public async Task UpdateLanguage(Guid userId, string? language)
         {
-            var user = await this.AppUnitOfWork.UserRepository.GetById(userId)
-                       ?? throw new EntityNotFoundException("User", "UserEntity", this.LocalizationService);
-
-            user.Language = Languages.ToSupported(language);
-
-            await this.AppUnitOfWork.UserRepository.UpdateEntity(user, this.UserContextReader);
-            await this.SaveAsync();
+            if (!await this.AppUnitOfWork.UserRepository.SetLanguageAsync(userId, Languages.ToSupported(language)))
+                throw new EntityNotFoundException("User", "UserEntity", this.LocalizationService);
         }
 
         protected override IRepository<UserEntity> GetRepository()
@@ -124,6 +129,18 @@ namespace GameHubz.Logic.Services
             // Canonicalize before the uniqueness check so all future lookups see the same value.
             registerUserPostDto.Email = (registerUserPostDto.Email ?? string.Empty).Trim().ToLowerInvariant();
 
+            // Checked and saved under one lock per address: two sign-ups at once (a double tap, a retried
+            // request) both passed the check, and an address with two accounts could not log in at all.
+            await this.AppUnitOfWork.ExecuteInTransactionAsync(async () =>
+            {
+                await this.AppUnitOfWork.UserRepository.LockEmailAsync(registerUserPostDto.Email);
+                await CreateRegisteredUser(registerUserPostDto);
+                return true;
+            });
+        }
+
+        private async Task CreateRegisteredUser(RegisterUserPostDto registerUserPostDto)
+        {
             if (await this.AppUnitOfWork.UserRepository.AnyByEmail(registerUserPostDto.Email))
             {
                 throw new UserAlreadyExistsException(this.LocalizationService);
@@ -421,6 +438,8 @@ namespace GameHubz.Logic.Services
             await this.AppUnitOfWork.UserRepository.UpdateEntity(userEntity, this.UserContextReader);
 
             await this.SaveAsync();
+
+            await this.AppUnitOfWork.UserRepository.ReleasePushTokenAsync(user.UserId);
         }
     }
 }

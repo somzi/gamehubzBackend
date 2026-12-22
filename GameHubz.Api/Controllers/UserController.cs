@@ -42,6 +42,16 @@ namespace GameHubz.Api.Controllers
             return Ok();
         }
 
+        [HttpPost("push-token/release")]
+        public async Task<IActionResult> ReleasePushToken([FromBody] UpdatePushTokenRequest request)
+        {
+            var tokenUserInfo = await this.userContextReader.GetTokenUserInfoFromContextThrowIfNull();
+
+            await this.Service.ReleasePushToken(tokenUserInfo.UserId, request.Token);
+
+            return Ok();
+        }
+
         [HttpPost("language")]
         public async Task<IActionResult> UpdateLanguage([FromBody] UpdateLanguageRequest request)
         {

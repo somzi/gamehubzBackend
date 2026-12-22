@@ -47,6 +47,24 @@ namespace GameHubz.Logic.Interfaces
 
         Task ClearPushTokenAsync(string pushToken);
 
+        /// <summary>
+        /// Hands the device to this account: the token leaves every other account that held it.
+        /// False when there is no such active account.
+        /// </summary>
+        Task<bool> SetPushTokenAsync(Guid userId, string? pushToken);
+
+        /// <summary>Drops the account's token, or only this one: another phone may have registered since.</summary>
+        Task ReleasePushTokenAsync(Guid userId, string? onlyToken = null);
+
+        /// <summary>False when there is no such active account.</summary>
+        Task<bool> SetLanguageAsync(Guid userId, string? language);
+
+        /// <summary>
+        /// Held until the current transaction ends, so two sign-ups with one address can't both pass the
+        /// uniqueness check. The column has no unique index.
+        /// </summary>
+        Task LockEmailAsync(string email);
+
         Task<List<string>> GetPushTokensByUserIds(List<Guid> userIds);
 
         /// <summary>Every requested user as a push recipient (token, language, id) — tokenless users included, for the inbox.</summary>

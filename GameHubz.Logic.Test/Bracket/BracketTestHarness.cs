@@ -423,6 +423,19 @@ namespace GameHubz.Logic.Test.Bracket
             ctx.SaveChanges();
         }
 
+        /// <summary>Account writes as a specific user. Nothing here sends mail or reaches the tournament service.</summary>
+        public UserService NewUserServiceAsUser(Guid userId)
+        {
+            var hasher = new Mock<IPasswordHasher>();
+            hasher.Setup(x => x.HashPassword(It.IsAny<string>(), It.IsAny<string>())).Returns("hash");
+
+            return new UserService(
+                new TestUnitOfWorkFactory(newContext(), localization), mapper,
+                new GameHubz.Logic.Validators.UserValidator(new TestUnitOfWorkFactory(newContext(), localization), localization),
+                localization, null!, searchService, BuildReader(userId, "User"), serviceFunctions,
+                new AnonymousUserContextReader(), new GameHubz.Logic.Utility.DateTimeProvider(), hasher.Object, null!, null!, Cache);
+        }
+
         /// <summary>TournamentTeamService acting as a specific user — drives the captain's lineup swap.</summary>
         public TournamentTeamService NewTournamentTeamServiceAsUser(Guid userId)
         {

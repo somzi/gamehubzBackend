@@ -465,6 +465,9 @@ namespace GameHubz.Logic.Services
 
             string? url = await storageService.UploadFileAsync(file, folderPath, fileName);
 
+            // Read again: the upload takes seconds, and saving the row read before it would undo any
+            // hub change made in the meantime.
+            hub = await this.AppUnitOfWork.HubRepository.GetByIdOrThrowIfNull(id);
             hub.AvatarUrl = url;
 
             await this.AppUnitOfWork.HubRepository.UpdateEntity(hub, this.UserContextReader);

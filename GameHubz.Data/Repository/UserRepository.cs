@@ -1,3 +1,4 @@
+using GameHubz.Common;
 using GameHubz.Common.Interfaces;
 using GameHubz.Common.Models;
 using GameHubz.Data.Base;
@@ -46,19 +47,25 @@ namespace GameHubz.Data.Repository
 
         public async Task<UserEntity?> GetByEmail(string email)
         {
+            // First, not Single: a double tap on "register" could once create two accounts, and Single
+            // then answered every login with a 500. The older one is the account, always.
             var normalized = email.ToLower();
             return await this.BaseDbSet()
                 .Include(x => x.UserRole)
                 .Where(x => x.Email.ToLower() == normalized && x.IsDeleted == false && x.IsActive == true)
-                .SingleOrDefaultAsync();
+                .OrderBy(x => x.CreatedOn).ThenBy(x => x.Id)
+                .FirstOrDefaultAsync();
         }
 
         public async Task<UserEntity?> ShallowGetByEmail(string email)
         {
             var normalized = email.ToLower();
+            // The address of a deleted (deactivated) account can be registered again, so there can be
+            // several rows; the active one is meant.
             return await this.BaseDbSet()
                 .Where(x => x.Email.ToLower() == normalized)
-                .SingleOrDefaultAsync();
+                .OrderByDescending(x => x.IsActive).ThenBy(x => x.CreatedOn).ThenBy(x => x.Id)
+                .FirstOrDefaultAsync();
         }
 
         public async Task<UserEntity?> GetByForgotPasswordToken(Guid forgotPasswordToken)
@@ -195,6 +202,51 @@ namespace GameHubz.Data.Repository
             await this.BaseDbSet()
                 .Where(x => x.PushToken == pushToken)
                 .ExecuteUpdateAsync(s => s.SetProperty(u => u.PushToken, (string?)null));
+        }
+
+        public async Task<bool> SetPushTokenAsync(Guid userId, string? pushToken)
+        {
+            if (pushToken != null)
+            {
+                await this.BaseDbSet()
+                    .Where(x => x.PushToken == pushToken && x.Id != userId)
+                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.PushToken, (string?)null));
+            }
+
+            return await this.BaseDbSet()
+                .Where(x => x.Id == userId && x.IsActive)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.PushToken, pushToken)) == 1;
+        }
+
+        public Task ReleasePushTokenAsync(Guid userId, string? onlyToken = null) =>
+            this.BaseDbSet()
+                .Where(x => x.Id == userId && (onlyToken == null || x.PushToken == onlyToken))
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.PushToken, (string?)null));
+
+        public async Task<bool> SetLanguageAsync(Guid userId, string? language) =>
+            await this.BaseDbSet()
+                .Where(x => x.Id == userId && x.IsActive)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.Language, language)) == 1;
+
+        public async Task LockEmailAsync(string email)
+        {
+            if (this.ContextBase.Database.ProviderName == "Npgsql.EntityFrameworkCore.PostgreSQL")
+            {
+                string key = $"user-email:{email.ToLowerInvariant()}";
+                await this.ContextBase.Database.ExecuteSqlInterpolatedAsync(
+                    $"SELECT pg_advisory_xact_lock(hashtextextended({key}, 0))");
+            }
+        }
+
+        // The app writes these two on their own (above), at the same moment as a login or a profile
+        // edit. A save of the whole row must not put back the values it happened to read earlier.
+        public override async Task UpdateEntity(BaseEntity entity, IUserContextReader userContextReader)
+        {
+            await base.UpdateEntity(entity, userContextReader);
+
+            var entry = this.ContextBase.Entry((UserEntity)entity);
+            entry.Property(x => x.PushToken).IsModified = false;
+            entry.Property(x => x.Language).IsModified = false;
         }
 
         public async Task<List<string>> GetPushTokensByUserIds(List<Guid> userIds)
