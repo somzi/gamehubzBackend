@@ -1,12 +1,6 @@
 using System.Globalization;
 using QuestPDF.Fluent;
 using QuestPDF.Infrastructure;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
-// Both SixLabors and QuestPDF define Image/Size — alias the imaging ones used in TryMakeCircle.
-using ISImage = SixLabors.ImageSharp.Image;
-using ISSize = SixLabors.ImageSharp.Size;
 
 namespace GameHubz.Logic.Services
 {
@@ -61,7 +55,7 @@ namespace GameHubz.Logic.Services
 
         public static byte[] Render(ProfileCardData d)
         {
-            byte[]? avatar = TryMakeCircle(d.Avatar, 160);
+            DiscordAvatar? avatar = DiscordAvatar.TryLoad(d.Avatar);
 
             var document = Document.Create(container =>
             {
@@ -102,12 +96,12 @@ namespace GameHubz.Logic.Services
                 .First();
         }
 
-        private static void Header(ColumnDescriptor panel, ProfileCardData d, byte[]? avatar)
+        private static void Header(ColumnDescriptor panel, ProfileCardData d, DiscordAvatar? avatar)
         {
             panel.Item().Row(row =>
             {
                 if (avatar != null)
-                    row.ConstantItem(64).Height(64).Image(avatar).FitArea();
+                    avatar.Draw(row.ConstantItem(64).Height(64), 64);
                 else
                     row.ConstantItem(64).Height(64).CornerRadius(32).Background(Cell).Border(1).BorderColor(Stroke)
                         .AlignMiddle().AlignCenter().Text(Initial(d.Name)).FontSize(24).Bold().FontColor(Accent);
@@ -338,45 +332,6 @@ namespace GameHubz.Logic.Services
                 + $"<circle cx=\"60\" cy=\"60\" r=\"52\" fill=\"none\" stroke=\"{track}\" stroke-width=\"10\"/>"
                 + arc
                 + "</svg>";
-        }
-
-        // Circular-crops the avatar with pure ImageSharp (no ImageSharp.Drawing dependency): resize-
-        // cover to a square, then zero the alpha outside the inscribed circle so the card background
-        // shows through the corners. Any failure (bad bytes, unreachable image) → no avatar.
-        private static byte[]? TryMakeCircle(byte[]? source, int size)
-        {
-            if (source == null || source.Length == 0)
-                return null;
-
-            try
-            {
-                using var image = ISImage.Load<Rgba32>(source);
-                image.Mutate(x => x.Resize(new ResizeOptions { Size = new ISSize(size, size), Mode = ResizeMode.Crop }));
-
-                float r = size / 2f;
-                image.ProcessPixelRows(accessor =>
-                {
-                    for (int y = 0; y < accessor.Height; y++)
-                    {
-                        Span<Rgba32> rowSpan = accessor.GetRowSpan(y);
-                        for (int x = 0; x < rowSpan.Length; x++)
-                        {
-                            float dx = x + 0.5f - r;
-                            float dy = y + 0.5f - r;
-                            if (dx * dx + dy * dy > r * r)
-                                rowSpan[x] = new Rgba32(0, 0, 0, 0);
-                        }
-                    }
-                });
-
-                using var ms = new MemoryStream();
-                image.SaveAsPng(ms);
-                return ms.ToArray();
-            }
-            catch
-            {
-                return null;
-            }
         }
     }
 }

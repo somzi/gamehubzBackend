@@ -1,11 +1,6 @@
 using System.Globalization;
 using QuestPDF.Fluent;
 using QuestPDF.Infrastructure;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
-using ISImage = SixLabors.ImageSharp.Image;
-using ISSize = SixLabors.ImageSharp.Size;
 
 namespace GameHubz.Logic.Services
 {
@@ -49,7 +44,7 @@ namespace GameHubz.Logic.Services
 
         public static byte[] Render(HubInfoCardData d)
         {
-            byte[]? avatar = TryMakeCircle(d.Avatar, 200);
+            DiscordAvatar? avatar = DiscordAvatar.TryLoad(d.Avatar);
 
             var document = Document.Create(container =>
             {
@@ -108,12 +103,12 @@ namespace GameHubz.Logic.Services
                 .First();
         }
 
-        private static void Header(ColumnDescriptor panel, HubInfoCardData d, byte[]? avatar)
+        private static void Header(ColumnDescriptor panel, HubInfoCardData d, DiscordAvatar? avatar)
         {
             panel.Item().Row(row =>
             {
                 if (avatar != null)
-                    row.ConstantItem(64).Height(64).Image(avatar).FitArea();
+                    avatar.Draw(row.ConstantItem(64).Height(64), 64);
                 else
                     row.ConstantItem(64).Height(64).CornerRadius(32).Background(Cell).Border(1).BorderColor(Stroke)
                         .AlignMiddle().AlignCenter().Text(Initial(d.Name)).FontSize(24).Bold().FontColor(Accent);
@@ -191,41 +186,5 @@ namespace GameHubz.Logic.Services
 
         private static string VerifiedIcon(string color)
             => Svg("<path d=\"M12 2l2.5 2.5L18 4l1 3.5L21.5 10 20 12l1.5 2-2.5 2.5L18 20l-3.5-1L12 22l-2.5-3-3.5 1-1-3.5L2.5 14 4 12 2.5 10 5 7.5 6 4l3.5 1L12 2z\"/><path d=\"m9 12 2 2 4-4\"/>", color);
-
-        private static byte[]? TryMakeCircle(byte[]? source, int size)
-        {
-            if (source == null || source.Length == 0)
-                return null;
-
-            try
-            {
-                using var image = ISImage.Load<Rgba32>(source);
-                image.Mutate(x => x.Resize(new ResizeOptions { Size = new ISSize(size, size), Mode = ResizeMode.Crop }));
-
-                float r = size / 2f;
-                image.ProcessPixelRows(accessor =>
-                {
-                    for (int y = 0; y < accessor.Height; y++)
-                    {
-                        Span<Rgba32> rowSpan = accessor.GetRowSpan(y);
-                        for (int x = 0; x < rowSpan.Length; x++)
-                        {
-                            float dx = x + 0.5f - r;
-                            float dy = y + 0.5f - r;
-                            if (dx * dx + dy * dy > r * r)
-                                rowSpan[x] = new Rgba32(0, 0, 0, 0);
-                        }
-                    }
-                });
-
-                using var ms = new MemoryStream();
-                image.SaveAsPng(ms);
-                return ms.ToArray();
-            }
-            catch
-            {
-                return null;
-            }
-        }
     }
 }

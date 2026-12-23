@@ -1,12 +1,6 @@
 using System.Globalization;
 using QuestPDF.Fluent;
 using QuestPDF.Infrastructure;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
-// Both SixLabors and QuestPDF define Image/Size — alias the imaging ones used in TryMakeCircle.
-using ISImage = SixLabors.ImageSharp.Image;
-using ISSize = SixLabors.ImageSharp.Size;
 
 namespace GameHubz.Logic.Services
 {
@@ -58,8 +52,8 @@ namespace GameHubz.Logic.Services
 
         public static byte[] Render(NextMatchCardData d)
         {
-            byte[]? playerAvatar = TryMakeCircle(d.PlayerAvatar, 200);
-            byte[]? opponentAvatar = TryMakeCircle(d.OpponentAvatar, 200);
+            DiscordAvatar? playerAvatar = DiscordAvatar.TryLoad(d.PlayerAvatar);
+            DiscordAvatar? opponentAvatar = DiscordAvatar.TryLoad(d.OpponentAvatar);
 
             var document = Document.Create(container =>
             {
@@ -116,7 +110,7 @@ namespace GameHubz.Logic.Services
                 .First();
         }
 
-        private static void FaceOff(ColumnDescriptor panel, NextMatchCardData d, byte[]? playerAvatar, byte[]? opponentAvatar)
+        private static void FaceOff(ColumnDescriptor panel, NextMatchCardData d, DiscordAvatar? playerAvatar, DiscordAvatar? opponentAvatar)
         {
             panel.Item().PaddingTop(4).Row(row =>
             {
@@ -131,12 +125,12 @@ namespace GameHubz.Logic.Services
             });
         }
 
-        private static void Side(RowDescriptor row, string name, byte[]? avatar)
+        private static void Side(RowDescriptor row, string name, DiscordAvatar? avatar)
         {
             row.RelativeItem().Column(c =>
             {
                 if (avatar != null)
-                    c.Item().AlignCenter().Width(84).Height(84).Image(avatar).FitArea();
+                    avatar.Draw(c.Item().AlignCenter().Width(84).Height(84), 84);
                 else
                     c.Item().AlignCenter().Width(84).Height(84).CornerRadius(42).Background(Cell).Border(1.5f).BorderColor(Stroke)
                         .AlignMiddle().AlignCenter().Text(Initial(name)).FontSize(30).Bold().FontColor(Accent);
@@ -234,44 +228,5 @@ namespace GameHubz.Logic.Services
 
         private static string TrophyIcon(string color)
             => Svg("<path d=\"M8 21h8M12 17v4M7 3h10v5a5 5 0 0 1-10 0V3z\"/><path d=\"M7 5H4c0 3 1.5 5 4 5M17 5h3c0 3-1.5 5-4 5\"/>", color);
-
-        // Circular-crops the avatar with pure ImageSharp (no ImageSharp.Drawing dependency): resize-
-        // cover to a square, then zero the alpha outside the inscribed circle so the panel background
-        // shows through the corners. Any failure (bad bytes, unreachable image) → no avatar.
-        private static byte[]? TryMakeCircle(byte[]? source, int size)
-        {
-            if (source == null || source.Length == 0)
-                return null;
-
-            try
-            {
-                using var image = ISImage.Load<Rgba32>(source);
-                image.Mutate(x => x.Resize(new ResizeOptions { Size = new ISSize(size, size), Mode = ResizeMode.Crop }));
-
-                float r = size / 2f;
-                image.ProcessPixelRows(accessor =>
-                {
-                    for (int y = 0; y < accessor.Height; y++)
-                    {
-                        Span<Rgba32> rowSpan = accessor.GetRowSpan(y);
-                        for (int x = 0; x < rowSpan.Length; x++)
-                        {
-                            float dx = x + 0.5f - r;
-                            float dy = y + 0.5f - r;
-                            if (dx * dx + dy * dy > r * r)
-                                rowSpan[x] = new Rgba32(0, 0, 0, 0);
-                        }
-                    }
-                });
-
-                using var ms = new MemoryStream();
-                image.SaveAsPng(ms);
-                return ms.ToArray();
-            }
-            catch
-            {
-                return null;
-            }
-        }
     }
 }

@@ -1,11 +1,6 @@
 using System.Globalization;
 using QuestPDF.Fluent;
 using QuestPDF.Infrastructure;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
-using ISImage = SixLabors.ImageSharp.Image;
-using ISSize = SixLabors.ImageSharp.Size;
 
 namespace GameHubz.Logic.Services
 {
@@ -70,7 +65,7 @@ namespace GameHubz.Logic.Services
 
         public static byte[] Render(LeaderboardCardData d)
         {
-            byte[]? hubAvatar = TryMakeCircle(d.HubAvatar, 160);
+            DiscordAvatar? hubAvatar = DiscordAvatar.TryLoad(d.HubAvatar);
 
             var document = Document.Create(container =>
             {
@@ -116,12 +111,12 @@ namespace GameHubz.Logic.Services
                 .First();
         }
 
-        private static void Header(ColumnDescriptor panel, LeaderboardCardData d, byte[]? hubAvatar)
+        private static void Header(ColumnDescriptor panel, LeaderboardCardData d, DiscordAvatar? hubAvatar)
         {
             panel.Item().Row(row =>
             {
                 if (hubAvatar != null)
-                    row.ConstantItem(52).Height(52).Image(hubAvatar).FitArea();
+                    hubAvatar.Draw(row.ConstantItem(52).Height(52), 52);
                 else
                     row.ConstantItem(52).Height(52).CornerRadius(26).Background(Cell).Border(1).BorderColor(Stroke)
                         .AlignMiddle().AlignCenter().Text(Initial(d.HubName)).FontSize(20).Bold().FontColor(Accent);
@@ -148,7 +143,7 @@ namespace GameHubz.Logic.Services
 
         private static void LeaderboardRow(ColumnDescriptor list, LeaderboardCardRow r, LeaderboardSort sort)
         {
-            byte[]? avatar = TryMakeCircle(r.Avatar, 100);
+            DiscordAvatar? avatar = DiscordAvatar.TryLoad(r.Avatar);
             string rankColor = r.Rank switch { 1 => TrophyGold, 2 => RankSilver, 3 => RankBronze, _ => TextLo };
             string primaryValue = sort switch
             {
@@ -166,7 +161,7 @@ namespace GameHubz.Logic.Services
 
                 // Player avatar (fallback = initial).
                 if (avatar != null)
-                    row.ConstantItem(34).PaddingLeft(8).Height(34).Image(avatar).FitArea();
+                    avatar.Draw(row.ConstantItem(34).PaddingLeft(8).Height(34), 26);
                 else
                     row.ConstantItem(34).PaddingLeft(8).Column(c => c.Item().Height(34).CornerRadius(17).Background(Bg).Border(1).BorderColor(Stroke)
                         .AlignMiddle().AlignCenter().Text(Initial(r.Name)).FontSize(13).Bold().FontColor(Accent));
@@ -263,41 +258,5 @@ namespace GameHubz.Logic.Services
 
         private static string TrophyIcon(string color)
             => Svg("<path d=\"M8 21h8M12 17v4M7 3h10v5a5 5 0 0 1-10 0V3z\"/><path d=\"M7 5H4c0 3 1.5 5 4 5M17 5h3c0 3-1.5 5-4 5\"/>", color);
-
-        private static byte[]? TryMakeCircle(byte[]? source, int size)
-        {
-            if (source == null || source.Length == 0)
-                return null;
-
-            try
-            {
-                using var image = ISImage.Load<Rgba32>(source);
-                image.Mutate(x => x.Resize(new ResizeOptions { Size = new ISSize(size, size), Mode = ResizeMode.Crop }));
-
-                float r = size / 2f;
-                image.ProcessPixelRows(accessor =>
-                {
-                    for (int y = 0; y < accessor.Height; y++)
-                    {
-                        Span<Rgba32> rowSpan = accessor.GetRowSpan(y);
-                        for (int x = 0; x < rowSpan.Length; x++)
-                        {
-                            float dx = x + 0.5f - r;
-                            float dy = y + 0.5f - r;
-                            if (dx * dx + dy * dy > r * r)
-                                rowSpan[x] = new Rgba32(0, 0, 0, 0);
-                        }
-                    }
-                });
-
-                using var ms = new MemoryStream();
-                image.SaveAsPng(ms);
-                return ms.ToArray();
-            }
-            catch
-            {
-                return null;
-            }
-        }
     }
 }

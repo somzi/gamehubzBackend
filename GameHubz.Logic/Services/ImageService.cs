@@ -1,7 +1,6 @@
 using Microsoft.AspNetCore.Http;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Processing;
 using GameHubz.DataModels.Config;
+using SkiaSharp;
 
 namespace GameHubz.Logic.Services
 {
@@ -29,24 +28,30 @@ namespace GameHubz.Logic.Services
             return blobInfo;
         }
 
-        private static MemoryStream ResizeImage(Stream file, int maxSize = 100)
+        /// <summary>
+        /// The image as a JPEG (quality 90) whose longer side is <paramref name="maxSize"/>, same proportions.
+        /// </summary>
+        /// <exception cref="InvalidDataException">Not an image, too large, or damaged.</exception>
+        public static MemoryStream ResizeImage(Stream file, int maxSize = 100)
         {
-            var outStream = new MemoryStream();
-
-            using var image = Image.Load(file);
+            using SKData data = SKData.Create(file) ?? throw new InvalidDataException("The file is empty.");
+            using SKBitmap image = ImageDecoder.Decode(data);
 
             double ratio = image.Width > image.Height
                 ? (double)maxSize / image.Width
                 : (double)maxSize / image.Height;
 
-            int width = (int)(image.Width * ratio);
-            int height = (int)(image.Height * ratio);
+            int width = Math.Max(1, (int)(image.Width * ratio));
+            int height = Math.Max(1, (int)(image.Height * ratio));
 
-            image.Mutate(
-                 i => i.Resize(width, height)
-                        .Crop(new Rectangle(0, 0, width, height)));
+            // Mipmaps, so that a large photo is averaged down instead of having pixels skipped.
+            using SKBitmap resized = image.Resize(
+                new SKSizeI(width, height), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear))
+                ?? throw new InvalidDataException("The image could not be resized.");
+            using SKData jpeg = resized.Encode(SKEncodedImageFormat.Jpeg, 90);
 
-            image.Save(outStream, new SixLabors.ImageSharp.Formats.Jpeg.JpegEncoder { Quality = 90 });
+            var outStream = new MemoryStream();
+            jpeg.SaveTo(outStream);
 
             return outStream;
         }

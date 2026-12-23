@@ -28,7 +28,8 @@
 		<PackageReference Include="NLog" Version="6.0.3" />
 		<PackageReference Include="QuestPDF" Version="2025.7.4" />
 		<PackageReference Include="RabbitMQ.Client" Version="6.8.1" />
-		<PackageReference Include="SixLabors.ImageSharp" Version="3.2.1" />
+		<PackageReference Include="SkiaSharp" Version="4.159.0" />
+		<PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.159.0" />
 		<!-- Only here to lift patched versions over what other packages bring in. -->
 		<PackageReference Include="Microsoft.AspNetCore.WebUtilities" Version="2.3.15" />
 		<PackageReference Include="System.Security.Cryptography.Pkcs" Version="9.0.23" />
