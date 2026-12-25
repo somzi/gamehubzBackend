@@ -151,6 +151,8 @@ namespace GameHubz.Logic.Test.Services
 
             var uow = new TestUnitOfWorkFactory(harness.ReadContext(), new LocalizationServiceFactory().CreateService()).CreateAppUnitOfWork();
             Assert.That(await uow.MatchRepository.GetWithEvidence(match.Id!.Value), Is.Not.Null, "match details");
+            // The home screen asks for this list on every open; a missing hub used to fail the whole request.
+            Assert.That(await uow.MatchRepository.GetByUser(participant), Is.Empty, "my matches");
             var approval = await uow.TournamentRepository.GetApprovalContext(tournamentId);
             Assert.That(approval!.HubOwnerUserId, Is.EqualTo(Guid.Empty), "no hub, no hub owner");
 
